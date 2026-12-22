@@ -23,6 +23,9 @@ jobs:
       deployments: write
       actions: read
     uses: ./.github/workflows/deploy-env.yml
+    # The environment's secrets (DB connections) reach a reusable workflow only with inherit
+    # (actions/runner#4453); declaring environment: in the called job is not enough.
+    secrets: inherit
     with:
       environment: sandbox
       artifact-run-id: ${{ inputs.run-id }}
