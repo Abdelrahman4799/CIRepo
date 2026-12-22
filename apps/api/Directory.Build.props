@@ -2,6 +2,8 @@
   <PropertyGroup>
     <!-- Task 2.2: restore only from committed packages.lock.json files -->
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- In CI (GitHub sets CI=true) fail if a lockfile is missing or out of date -->
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 </Project>

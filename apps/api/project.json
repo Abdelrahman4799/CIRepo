@@ -5,15 +5,20 @@
     "build": {
       "executor": "nx:run-commands",
       "outputs": ["{projectRoot}/src/CiRepo.Api/bin", "{projectRoot}/openapi"],
+      "parallelism": false,
       "options": { "cwd": "{projectRoot}", "command": "dotnet build CiRepo.Api.slnx --configuration Release" }
     },
     "lint": {
       "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "parallelism": false,
       "options": { "cwd": "{projectRoot}", "command": "dotnet format CiRepo.Api.slnx --verify-no-changes --severity warn" }
     },
     "test": {
       "executor": "nx:run-commands",
-      "options": { "cwd": "{projectRoot}", "command": "dotnet test CiRepo.Api.slnx --configuration Release" }
+      "dependsOn": ["build"],
+      "parallelism": false,
+      "options": { "cwd": "{projectRoot}", "command": "dotnet test CiRepo.Api.slnx --configuration Release --no-build" }
     },
     "dev": {
       "executor": "nx:run-commands",
