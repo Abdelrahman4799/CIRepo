@@ -1,0 +1,30 @@
+# M1 / Task 1.9: Engineering must approve changes to CI, build config, dependencies and migrations.
+# Trial repo: @MuhammadEmad96 stands in for the Engineering team.
+# Real repo (enspct/platform): replace with @enspct/engineering.
+
+# CI pipelines
+/.github/                         @MuhammadEmad96
+
+# Workspace, build, lint and compiler configs
+/nx.json                          @MuhammadEmad96
+**/project.json                   @MuhammadEmad96
+**/tsconfig*.json                 @MuhammadEmad96
+**/eslint.config.*                @MuhammadEmad96
+**/vite.config.*                  @MuhammadEmad96
+/.nvmrc                           @MuhammadEmad96
+/.npmrc                           @MuhammadEmad96
+**/global.json                    @MuhammadEmad96
+**/Directory.Build.props          @MuhammadEmad96
+**/Directory.Packages.props       @MuhammadEmad96
+**/*.csproj                       @MuhammadEmad96
+**/*.slnx                         @MuhammadEmad96
+**/dotnet-tools.json              @MuhammadEmad96
+
+# Package manifests and lockfiles (npm/pnpm and NuGet)
+**/package.json                   @MuhammadEmad96
+/pnpm-lock.yaml                   @MuhammadEmad96
+/pnpm-workspace.yaml              @MuhammadEmad96
+**/packages.lock.json             @MuhammadEmad96
+
+# SQL migrations
+**/Migrations/                    @MuhammadEmad96
