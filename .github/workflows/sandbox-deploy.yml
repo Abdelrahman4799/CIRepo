@@ -1,0 +1,28 @@
+# CI-Kit — Deploy a branch's dry-run package to the sandbox environment (milestone M4 test harness).
+# Used to test failure paths (bad migration, failing health check, rollback) without merging anything.
+# 1. Actions > Release Package > Run workflow on your branch (a dry run; keeps the package 1 day).
+# 2. Actions > Sandbox deploy > Run workflow, with that run's id (the number in its URL).
+name: Sandbox deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Run id of a successful Release Package dry run
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to sandbox
+    permissions:
+      contents: read
+      deployments: write
+      actions: read
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: sandbox
+      artifact-run-id: ${{ inputs.run-id }}

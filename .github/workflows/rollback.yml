@@ -1,0 +1,56 @@
+# CI-Kit — Roll back an environment (milestone M4, Task 4.10).
+# Switches to an earlier build that was verified on that environment and is still on the server.
+# No database restore and no migrations: data saved since the release is kept.
+# Started by an Engineering member; staging still needs the environment approval.
+name: Roll back
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to roll back
+        type: choice
+        options: [qa, staging, sandbox]
+        required: true
+      target:
+        description: "Build to go back to (build-N, package name or SHA). Empty = the previous older build."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Engineering
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: qa and staging only from main
+        if: inputs.environment != 'sandbox' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Roll back qa or staging from main only (this run: $GITHUB_REF)."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Started by Engineering
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
+        run: bash .github/scripts/engineering-actor.sh
+
+  rollback:
+    name: Roll back ${{ inputs.environment }}
+    needs: check
+    permissions:
+      contents: read
+      deployments: write
+      actions: read
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: ${{ inputs.environment }}
+      mode: rollback
+      target: ${{ inputs.target }}

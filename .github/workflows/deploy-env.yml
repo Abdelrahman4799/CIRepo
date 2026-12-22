@@ -1,0 +1,238 @@
+# CI-Kit — Deploy one environment (milestone M4). Reusable: called by release.yml (qa, automatic),
+# promote-staging.yml (staging, manual + Engineering approval), rollback.yml and sandbox-deploy.yml.
+# Runs ONLY on the environment's own self-hosted Windows runner (label deploy-<environment>), which
+# refuses any other workflow (runner-job-started.ps1 on the host).
+# Never builds anything: it deploys the package that already exists (Task 4.4).
+name: Deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: qa, staging or sandbox
+        type: string
+        required: true
+      mode:
+        description: deploy or rollback
+        type: string
+        default: deploy
+      tag:
+        description: "deploy: the release to deploy, e.g. build-12"
+        type: string
+        default: ""
+      artifact-run-id:
+        description: "deploy, sandbox only: run id of a Release Package dry run whose package to deploy"
+        type: string
+        default: ""
+      target:
+        description: "rollback: build to go back to (tag, package name or SHA). Empty = the previous older build"
+        type: string
+        default: ""
+      skip-if-older:
+        description: "deploy: do nothing if the environment already runs a newer build (automatic qa deploys)"
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    name: ${{ inputs.mode }} ${{ inputs.environment }}
+    runs-on: [self-hosted, windows, "deploy-${{ inputs.environment }}"]
+    # deployment: false — the environment's secrets, variables and required reviewers apply, but GitHub's
+    # automatic deployment record (which would carry the workflow's commit, not the deployed build) is
+    # replaced by the record created below with the real build SHA.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
+    # Task 4.5: one deploy at a time per environment. A running deploy is never cancelled; a newer waiting
+    # deploy replaces an older waiting one, so the waiting deploy is always the newest build.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    timeout-minutes: 30
+    permissions:
+      contents: read      # download the release
+      deployments: write  # deployment record + status
+      actions: read       # sandbox: download a dry-run artifact
+    defaults:
+      run:
+        shell: powershell
+    env:
+      IN_ENV: ${{ inputs.environment }}
+      IN_MODE: ${{ inputs.mode }}
+      IN_TAG: ${{ inputs.tag }}
+      IN_RUN_ID: ${{ inputs.artifact-run-id }}
+      IN_TARGET: ${{ inputs.target }}
+      IN_SKIP: ${{ inputs.skip-if-older }}
+      INSTALL_ROOT: ${{ vars.INSTALL_ROOT }}
+      APP_PORT: ${{ vars.APP_PORT }}
+      APP_URLS: ${{ vars.APP_URLS }}
+      TASK_NAME: ${{ vars.TASK_NAME }}
+      HEALTH_TIMEOUT_SEC: ${{ vars.HEALTH_TIMEOUT_SEC || '90' }}
+      BACKUP_REQUIRED: ${{ vars.BACKUP_REQUIRED || 'false' }}
+      KEEP_RELEASES: ${{ vars.KEEP_RELEASES || '5' }}
+      KEEP_BACKUPS: ${{ vars.KEEP_BACKUPS || '5' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check inputs and environment settings
+        env:
+          HAS_APP_DB: ${{ secrets.APP_DB_CONNECTION != '' }}
+          HAS_DEPLOY_DB: ${{ secrets.DEPLOY_DB_CONNECTION != '' }}
+        run: |
+          $errors = @()
+          if ($env:IN_ENV -notin 'qa', 'staging', 'sandbox') { $errors += "Unknown environment '$env:IN_ENV'." }
+          if ($env:IN_MODE -notin 'deploy', 'rollback') { $errors += "Unknown mode '$env:IN_MODE'." }
+          if ($env:IN_ENV -ne 'sandbox' -and $env:GITHUB_REF -ne 'refs/heads/main') { $errors += "$env:IN_ENV deploys only from main (this run: $env:GITHUB_REF)." }
+          if ($env:IN_MODE -eq 'deploy') {
+            if ([bool]$env:IN_TAG -eq [bool]$env:IN_RUN_ID) { $errors += 'A deploy needs exactly one of: tag, artifact-run-id.' }
+            if ($env:IN_TAG -and $env:IN_TAG -notmatch '^build-[0-9]+$') { $errors += "Tag '$env:IN_TAG' is not a build tag (build-<N>)." }
+            if ($env:IN_RUN_ID -and $env:IN_ENV -ne 'sandbox') { $errors += 'Dry-run packages can only go to sandbox.' }
+            if ($env:IN_RUN_ID -and $env:IN_RUN_ID -notmatch '^[0-9]+$') { $errors += 'artifact-run-id must be a number.' }
+          }
+          foreach ($v in 'INSTALL_ROOT', 'APP_PORT', 'TASK_NAME') {
+            if (-not [Environment]::GetEnvironmentVariable($v)) { $errors += "Variable $v is not set on the '$env:IN_ENV' environment." }
+          }
+          if ($env:HAS_APP_DB -ne 'true') { $errors += "Secret APP_DB_CONNECTION is not set on the '$env:IN_ENV' environment." }
+          if ($env:HAS_DEPLOY_DB -ne 'true') { $errors += "Secret DEPLOY_DB_CONNECTION is not set on the '$env:IN_ENV' environment." }
+          if ($errors) { $errors | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+          Write-Host "OK: $env:IN_MODE $env:IN_ENV on $env:RUNNER_NAME"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/deploy
+
+      - name: Get the release package (never rebuilt) (Task 4.4)
+        if: inputs.mode == 'deploy' && inputs.tag != ''
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'pkg'
+          if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $pkgDir | Out-Null
+          gh release download $env:IN_TAG -R $env:GITHUB_REPOSITORY -D $pkgDir -p '*.zip' -p '*.zip.sha256' -p 'manifest.json' 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::The package for $env:IN_TAG was not found. Deploys never rebuild: publish the build first (Release Package on main)."
+            exit 1
+          }
+
+      - name: Check the dry-run package's run (sandbox)
+        if: inputs.mode == 'deploy' && inputs.artifact-run-id != ''
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:IN_RUN_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $run) { Write-Host "::error::Run $env:IN_RUN_ID not found."; exit 1 }
+          if ($run.path -ne '.github/workflows/release.yml' -or $run.conclusion -ne 'success') {
+            Write-Host "::error::Run $env:IN_RUN_ID must be a successful Release Package run (it is: $($run.path), $($run.conclusion))."
+            exit 1
+          }
+          Write-Host "Dry-run package from $($run.head_branch) @ $($run.head_sha)"
+
+      - name: Get the dry-run package (sandbox)
+        if: inputs.mode == 'deploy' && inputs.artifact-run-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}\pkg
+          run-id: ${{ inputs.artifact-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Find the package files
+        id: pkg
+        if: inputs.mode == 'deploy'
+        run: |
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'pkg'
+          $zips = @(Get-ChildItem $pkgDir -Filter *.zip -File)
+          if ($zips.Count -ne 1) { Write-Host "::error::Expected one package zip, found $($zips.Count)."; exit 1 }
+          if (-not (Test-Path "$($zips[0].FullName).sha256")) { Write-Host "::error::$($zips[0].Name).sha256 is missing."; exit 1 }
+          if (-not (Test-Path "$pkgDir\manifest.json")) { Write-Host "::error::manifest.json is missing."; exit 1 }
+          "zip=$($zips[0].FullName)", "manifest=$pkgDir\manifest.json" | ForEach-Object { [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$_`n") }
+
+      - name: Plan
+        id: plan
+        env:
+          MANIFEST: ${{ steps.pkg.outputs.manifest }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\deploy\Deploy-Release.ps1" -Plan -Mode $env:IN_MODE -InstallRoot $env:INSTALL_ROOT `
+            -ManifestFile $env:MANIFEST -Tag $env:IN_TAG -Target $env:IN_TARGET -SkipIfOlder:($env:IN_SKIP -eq 'true')
+          exit $LASTEXITCODE
+
+      - name: Record the deployment on GitHub
+        id: record
+        if: steps.plan.outputs.action != 'skip'
+        env:
+          SHA: ${{ steps.plan.outputs.sha }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          PACKAGE: ${{ steps.plan.outputs.package }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ref = if ($env:TAG) { $env:TAG } else { $env:SHA }
+          $body = @{
+            ref = $ref; environment = $env:IN_ENV; auto_merge = $false; required_contexts = @()
+            production_environment = $false; transient_environment = $false
+            description = "$env:IN_MODE $env:PACKAGE"
+            payload = @{ package = $env:PACKAGE; sha = $env:SHA; mode = $env:IN_MODE; run = $env:GITHUB_RUN_ID }
+          } | ConvertTo-Json -Depth 5 -Compress
+          $id = $body | gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments" --input - --jq '.id'
+          if ($LASTEXITCODE -ne 0 -or -not $id) { Write-Host "::error::Could not create the deployment record."; exit 1 }
+          gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments/$id/statuses" -f state=in_progress `
+            -f log_url="$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" | Out-Null
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "id=$id`n")
+          Write-Host "Deployment ${id}: $env:IN_MODE $env:PACKAGE ($env:SHA) to $env:IN_ENV"
+
+      - name: Deploy (backup, migrations, switch, health check)
+        id: deploy
+        if: steps.plan.outputs.action != 'skip'
+        env:
+          APP_DB_CONNECTION: ${{ secrets.APP_DB_CONNECTION }}
+          DEPLOY_DB_CONNECTION: ${{ secrets.DEPLOY_DB_CONNECTION }}
+          ZIP: ${{ steps.pkg.outputs.zip }}
+          TARGET_PACKAGE: ${{ steps.plan.outputs.package }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\deploy\Deploy-Release.ps1" -Mode $env:IN_MODE -InstallRoot $env:INSTALL_ROOT `
+            -PackageZip $env:ZIP -Tag $env:TAG -Target $env:TARGET_PACKAGE -Port ([int]$env:APP_PORT) -Urls $env:APP_URLS `
+            -HealthTimeoutSec ([int]$env:HEALTH_TIMEOUT_SEC) -BackupRequired $env:BACKUP_REQUIRED `
+            -KeepReleases ([int]$env:KEEP_RELEASES) -KeepBackups ([int]$env:KEEP_BACKUPS) -TaskName $env:TASK_NAME
+          exit $LASTEXITCODE
+
+      - name: Set the deployment result on GitHub
+        if: always() && steps.record.outputs.id != ''
+        env:
+          ID: ${{ steps.record.outputs.id }}
+          STATE: ${{ steps.deploy.outcome == 'success' && 'success' || 'failure' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # auto_inactive=false: earlier successful deployments keep their status, so release retention
+          # can see every build that was verified here (rollback targets).
+          gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments/$env:ID/statuses" -f state=$env:STATE -F auto_inactive=false `
+            -f log_url="$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not set deployment $env:ID to $env:STATE." }
+
+      - name: Keep the app logs of a failed deploy
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-logs-${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\deploy-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        env:
+          ACTION: ${{ steps.plan.outputs.action }}
+          PACKAGE: ${{ steps.plan.outputs.package }}
+          REASON: ${{ steps.plan.outputs.reason }}
+          OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          $line = switch ($env:ACTION) {
+            'skip'  { "Skipped $env:PACKAGE on $($env:IN_ENV): $env:REASON." }
+            default { "$env:IN_MODE $env:PACKAGE on $($env:IN_ENV): $env:OUTCOME." }
+          }
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### $line`n")
+          Write-Host $line
+
+      - name: Remove the downloaded package
+        if: always()
+        run: |
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'pkg'
+          if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }

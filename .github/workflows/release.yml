@@ -1,7 +1,8 @@
 # CI-Kit — Release Package (milestone M3). Built in the trial repo MohamedEmad-CodeLab/CIRepo.
 # Every green push to main makes exactly one immutable Windows package: <APP_NAME>-build-<N>-<sha7>.zip
 # Manual run (workflow_dispatch) on any branch = dry run: same checks and package, kept 1 day as a
-# workflow artifact, never a release and no build number used.
+# workflow artifact, never a release and no build number used (sandbox-deploy.yml can deploy it).
+# M4: after publishing, the build is deployed to qa automatically (deploy-env.yml, self-hosted runner).
 # >>> Per-repo values live ONLY in the "env:" block below. inventory.sh --apply fills them from kit.env. <<<
 name: Release Package
 
@@ -30,7 +31,7 @@ env:
   NX_NO_CLOUD: "true"
   NX_DAEMON: "false"
 
-# GitHub-hosted runners only. No continue-on-error, no retries. Every job has a timeout.
+# GitHub-hosted runners for every job except the qa deploy. No continue-on-error, no retries. Every job has a timeout.
 # No concurrency group: every merge must get its own package; the build-number tag is the lock.
 jobs:
   verify:
@@ -262,7 +263,7 @@ jobs:
           name: package
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
-          retention-days: ${{ steps.number.outputs.tag != '' && 7 || 1 }}
+          retention-days: 1   # only for this run's install test and publish; the release keeps the package
       - name: Free the build number if this job failed
         if: failure() && steps.number.outputs.tag != ''
         env:
@@ -359,6 +360,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_KEEP: ${{ vars.RELEASE_KEEP }}
         run: bash .github/scripts/retention.sh
+
+  # M4 / Task 4.2: every green main build goes to qa with no manual step. skip-if-older: if builds
+  # finish out of order, qa never goes back to an older build than the one it runs.
+  # Switched on by the repo variable QA_DEPLOY_ENABLED=true once the qa runner exists (until then the
+  # job would wait 24 h for a runner and then fail the release run).
+  deploy-qa:
+    name: Deploy to qa
+    needs: [package, publish]
+    if: needs.package.outputs.tag != '' && vars.QA_DEPLOY_ENABLED == 'true'
+    permissions:
+      contents: read
+      deployments: write
+      actions: read
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: qa
+      tag: ${{ needs.package.outputs.tag }}
+      skip-if-older: true
 
   # Task 3.5: if anything after the number was reserved failed, free the number (no package exists).
   release-number-cleanup:

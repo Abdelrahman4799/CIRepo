@@ -1,0 +1,63 @@
+# CI-Kit — Promote a build to staging (milestone M4, Tasks 4.3 and 4.4).
+# Manual only. Started by an Engineering member, only for a published build that passed qa, and the
+# deploy job then waits for an Engineering approval on the "staging" environment (required reviewers).
+# Never rebuilds: the same package that ran on qa is installed.
+name: Promote to staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build to promote, e.g. build-12. Empty = the build qa runs now."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Engineering + qa passed + package exists
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+      statuses: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Promote from main only (this run: $GITHUB_REF)."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Started by Engineering
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
+        run: bash .github/scripts/engineering-actor.sh
+      - name: Package exists and qa passed
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          QA_SIGNOFF_REQUIRED: ${{ vars.QA_SIGNOFF_REQUIRED }}
+        run: bash .github/scripts/promote-check.sh
+
+  deploy:
+    name: Deploy to staging
+    needs: check
+    permissions:
+      contents: read
+      deployments: write
+      actions: read
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: staging
+      tag: ${{ needs.check.outputs.tag }}
