@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CiRepo.Api/CiRepo.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CiRepo.Api.Tests/CiRepo.Api.Tests.csproj" />
+  </Folder>
+</Solution>

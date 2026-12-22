@@ -1,0 +1,24 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "api",
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "outputs": ["{projectRoot}/src/CiRepo.Api/bin", "{projectRoot}/openapi"],
+      "options": { "cwd": "{projectRoot}", "command": "dotnet build CiRepo.Api.slnx --configuration Release" }
+    },
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "{projectRoot}", "command": "dotnet format CiRepo.Api.slnx --verify-no-changes --severity warn" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "{projectRoot}", "command": "dotnet test CiRepo.Api.slnx --configuration Release" }
+    },
+    "dev": {
+      "executor": "nx:run-commands",
+      "continuous": true,
+      "options": { "cwd": "{projectRoot}", "command": "dotnet watch run --project src/CiRepo.Api/CiRepo.Api.csproj" }
+    }
+  }
+}

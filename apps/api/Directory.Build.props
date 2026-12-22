@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Task 2.2: restore only from committed packages.lock.json files -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

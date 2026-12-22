@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.nx/
+bin/
+obj/
+*.user
+.vs/
+.vscode/
+apps/api/openapi/
