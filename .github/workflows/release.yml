@@ -1,0 +1,381 @@
+# CI-Kit — Release Package (milestone M3). Built in the trial repo MohamedEmad-CodeLab/CIRepo.
+# Every green push to main makes exactly one immutable Windows package: <APP_NAME>-build-<N>-<sha7>.zip
+# Manual run (workflow_dispatch) on any branch = dry run: same checks and package, kept 1 day as a
+# workflow artifact, never a release and no build number used.
+# >>> Per-repo values live ONLY in the "env:" block below. inventory.sh --apply fills them from kit.env. <<<
+name: Release Package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Task 5.4 style least privilege: read-only by default; write only where a job needs it.
+permissions:
+  contents: read
+
+env:
+  # ---- Per-repo values (paths are relative to the repo root) ----
+  API_DIR: apps/api
+  API_SOLUTION: apps/api/CiRepo.Api.slnx
+  API_PROJECT: apps/api/src/CiRepo.Api/CiRepo.Api.csproj
+  WEB_DIST: apps/web/dist
+  APP_NAME: cirepo
+  HEALTH_PATH: /health                                     # must answer 200 and show the commit SHA (M4 task 4.9)
+  NX_PARALLEL: "3"                                         # "1" if .NET targets clash in obj/
+  # ---- Fixed values ----
+  SONAR_SCANNER_VERSION: "12.2.0"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  NX_NO_CLOUD: "true"
+  NX_DAEMON: "false"
+
+# GitHub-hosted runners only. No continue-on-error, no retries. Every job has a timeout.
+# No concurrency group: every merge must get its own package; the build-number tag is the lock.
+jobs:
+  verify:
+    name: Build, lint, test (all projects)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1  (version from packageManager)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ${{ env.API_DIR }}/global.json
+      - name: Install from lockfile only (Task 3.1)
+        run: pnpm install --frozen-lockfile
+      - name: Locked NuGet restore when the repo has lockfiles
+        run: |
+          if [[ -n "$(git ls-files "*packages.lock.json")" ]]; then
+            echo "RestoreLockedMode=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No packages.lock.json in the repo: NuGet restore is not locked."
+          fi
+      - name: Build, lint and test every project (Task 3.1)
+        run: pnpm nx run-many -t build lint test --skip-nx-cache --output-style=static --parallel="$NX_PARALLEL"
+      - name: Keep the built web files for the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: ${{ env.WEB_DIST }}
+          if-no-files-found: error
+          retention-days: 1
+
+  sonar:
+    name: SonarQube full analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Require Sonar configuration
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORG: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        run: |
+          if [[ -z "$SONAR_TOKEN" || -z "$SONAR_ORG" || -z "$SONAR_KEY" ]]; then
+            echo "::error::Set secret SONAR_TOKEN and variables SONAR_ORGANIZATION / SONAR_PROJECT_KEY."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ${{ env.API_DIR }}/global.json
+      - name: Locked NuGet restore when the repo has lockfiles
+        run: |
+          if [[ -n "$(git ls-files "*packages.lock.json")" ]]; then echo "RestoreLockedMode=true" >> "$GITHUB_ENV"; fi
+      - name: Install SonarScanner for .NET (pinned)
+        run: dotnet tool install dotnet-sonarscanner --version "$SONAR_SCANNER_VERSION" --tool-path "$RUNNER_TEMP/sonar"
+      - name: Analyse the whole branch (Task 3.2)
+        working-directory: ${{ env.API_DIR }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_ORG: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Main is the Sonar main branch. Other branches need a paid plan and must not overwrite main's analysis.
+          if [[ "$BRANCH" != "main" ]]; then
+            echo "::notice::Dry run on '$BRANCH': Sonar analysis is skipped (branch analysis needs a paid Sonar plan). On main it always runs."
+            exit 0
+          fi
+          "$RUNNER_TEMP/sonar/dotnet-sonarscanner" begin /k:"$SONAR_KEY" /o:"$SONAR_ORG" /d:sonar.token="$SONAR_TOKEN" \
+            /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.projectBaseDir="$GITHUB_WORKSPACE" \
+            /d:sonar.exclusions="**/node_modules/**,**/dist/**,**/bin/**,**/obj/**,**/Migrations/**" \
+            /d:sonar.qualitygate.wait=false
+          dotnet build "$GITHUB_WORKSPACE/$API_SOLUTION" --configuration Release
+          "$RUNNER_TEMP/sonar/dotnet-sonarscanner" end /d:sonar.token="$SONAR_TOKEN"
+          echo "ANALYSED=1" >> "$GITHUB_ENV"
+      - name: Quality gate result (coverage ignored)
+        if: env.ANALYSED == '1'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: bash .github/scripts/sonar-gate.sh "$API_DIR/.sonarqube/out/.sonar/report-task.txt"
+
+  vuln-scan:
+    name: Vulnerability scan (all packages)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ${{ env.API_DIR }}/global.json
+      - name: npm/pnpm packages, including dev dependencies (Task 3.3)
+        run: pnpm audit --audit-level high
+      - name: NuGet packages, including transitive ones (Task 3.3)
+        working-directory: ${{ env.API_DIR }}   # global.json here pins the SDK
+        run: |
+          if [[ -n "$(git ls-files "*packages.lock.json")" ]]; then export RestoreLockedMode=true; fi
+          dotnet restore "$GITHUB_WORKSPACE/$API_SOLUTION"
+          dotnet list "$GITHUB_WORKSPACE/$API_SOLUTION" package --vulnerable --include-transitive --format json > "$RUNNER_TEMP/nuget-vuln.json"
+          jq -r '.projects[]?.frameworks[]? | (.topLevelPackages // []) + (.transitivePackages // []) | .[]
+                 | select(.vulnerabilities) | .id as $id | .resolvedVersion as $v | .vulnerabilities[]
+                 | "\(.severity)\t\($id) \($v)\t\(.advisoryurl)"' "$RUNNER_TEMP/nuget-vuln.json" | sort -u | tee "$RUNNER_TEMP/nuget-vuln.txt"
+          if grep -qE '^(High|Critical)' "$RUNNER_TEMP/nuget-vuln.txt"; then
+            echo "::error::NuGet packages with High/Critical vulnerabilities (see list above)."
+            exit 1
+          fi
+          echo "No High/Critical NuGet vulnerabilities."
+
+  migrations:
+    name: SQL migrations on real SQL Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ${{ env.API_DIR }}/global.json
+      - name: Start SQL Server 2022 (throwaway, random password)
+        run: |
+          pw="Ci-$(openssl rand -hex 16)-Aa1!"
+          echo "::add-mask::$pw"
+          echo "SA_PW=$pw" >> "$GITHUB_ENV"
+          docker run -d --name mssql -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$pw" mcr.microsoft.com/mssql/server:2022-latest >/dev/null
+          for _ in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$pw" -Q "SELECT 1" >/dev/null 2>&1; then echo "SQL Server is up."; exit 0; fi
+            sleep 3
+          done
+          docker logs mssql | tail -20; echo "::error::SQL Server did not start."; exit 1
+      - name: Create the idempotent migration script (the same file goes into the package)
+        working-directory: ${{ env.API_DIR }}   # global.json here pins the SDK
+        run: |
+          if [[ -n "$(git ls-files "*packages.lock.json")" ]]; then export RestoreLockedMode=true; fi
+          proj="$GITHUB_WORKSPACE/$API_PROJECT"
+          ef=$(grep -ohE 'Microsoft\.EntityFrameworkCore[.A-Za-z]*" Version="[^"]+' "$proj" | head -1 | sed 's/.*Version="//')
+          [[ -n "$ef" ]] || { echo "::error::No Microsoft.EntityFrameworkCore package version in $API_PROJECT."; exit 1; }
+          dotnet tool install dotnet-ef --version "$ef" --tool-path "$RUNNER_TEMP/ef"
+          dotnet restore "$proj"
+          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent --project "$proj" --output "$RUNNER_TEMP/migrations.sql"
+          echo "Migrations in the script: $(grep -c "INSERT INTO \[__EFMigrationsHistory\]" "$RUNNER_TEMP/migrations.sql")"
+      - name: Apply to SQL Server, then apply again (must be safe to re-run) (Task 3.4)
+        run: |
+          docker cp "$RUNNER_TEMP/migrations.sql" mssql:/tmp/migrations.sql
+          sql() { docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P "$SA_PW" "$@"; }
+          sql -Q "CREATE DATABASE ci_release"
+          sql -d ci_release -i /tmp/migrations.sql
+          sql -d ci_release -i /tmp/migrations.sql
+          expected=$(grep -c "INSERT INTO \[__EFMigrationsHistory\]" "$RUNNER_TEMP/migrations.sql")
+          applied=$(sql -d ci_release -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM [__EFMigrationsHistory]" | tr -d '[:space:]')
+          echo "Migrations applied: $applied of $expected"
+          [[ "$applied" == "$expected" ]] || { echo "::error::Applied $applied migrations, expected $expected."; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: migrations-sql
+          path: ${{ runner.temp }}/migrations.sql
+          if-no-files-found: error
+          retention-days: 1
+
+  # Task 3.5: the package is built only when every check above passed.
+  package:
+    name: Build the Windows package
+    needs: [verify, sonar, vuln-scan, migrations]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write   # reserve the build number (tag) on main
+    outputs:
+      name: ${{ steps.build.outputs.name }}
+      number: ${{ steps.number.outputs.number }}
+      tag: ${{ steps.number.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: ${{ env.API_DIR }}/global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: migrations-sql
+          path: ${{ runner.temp }}/db
+      - name: Install gitleaks 8.30.1 (checksum verified)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Reserve the next build number (main only) (Task 3.7)
+        id: number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == "push" ]]; then
+            bash .github/scripts/release-number.sh "$GITHUB_SHA"
+          else
+            echo "Dry run: no build number is used."
+            { echo "number=0"; echo "tag="; } >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build, check and zip the package (Tasks 3.6, 3.8)
+        id: build
+        env:
+          NUMBER: ${{ steps.number.outputs.number }}
+          WEB_DIST_DIR: ${{ runner.temp }}/web-dist
+          MIGRATIONS_SQL: ${{ runner.temp }}/db/migrations.sql
+          GITLEAKS: ${{ runner.temp }}/gitleaks
+          OUT_DIR: ${{ runner.temp }}/out
+        run: bash .github/scripts/build-package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: ${{ steps.number.outputs.tag != '' && 7 || 1 }}
+      - name: Free the build number if this job failed
+        if: failure() && steps.number.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.number.outputs.tag }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" && echo "Freed $TAG."
+
+  install-test:
+    name: Offline install test (Windows)
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}\pkg
+      - name: Install with the package's own install.ps1, then start the app with internet blocked
+        shell: pwsh
+        env:
+          PKG_NAME: ${{ needs.package.outputs.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP "pkg\$env:PKG_NAME.zip"
+          $root = Join-Path $env:RUNNER_TEMP 'install'
+          # install.ps1 is inside the package; take it out first (as an operator would).
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip)
+          $entry = $z.Entries | Where-Object FullName -eq "$env:PKG_NAME/install.ps1"
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$env:RUNNER_TEMP\install.ps1", $true); $z.Dispose()
+          $release = & "$env:RUNNER_TEMP\install.ps1" -Package $zip -InstallRoot $root
+          $app = Join-Path $release 'app'
+          $manifest = Get-Content (Join-Path $release 'manifest.json') | ConvertFrom-Json
+          $exe = Join-Path $app $manifest.entryPoint
+          if (-not (Test-Path $exe)) { throw "Entry point not found: $exe" }
+          # No internet for the app: block all outbound traffic of the installed executable (loopback still works).
+          New-NetFirewallRule -DisplayName 'ci-kit-offline' -Direction Outbound -Action Block -Program $exe | Out-Null
+          $env:ASPNETCORE_URLS = 'http://127.0.0.1:5080'
+          $env:ASPNETCORE_ENVIRONMENT = 'Production'
+          $p = Start-Process -FilePath $exe -WorkingDirectory $app -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\app.out" -RedirectStandardError "$env:RUNNER_TEMP\app.err"
+          $ok = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            try { $r = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:5080$env:HEALTH_PATH" -TimeoutSec 5; $ok = $true; break } catch { }
+          }
+          if (-not $ok) { Get-Content "$env:RUNNER_TEMP\app.out","$env:RUNNER_TEMP\app.err" -ErrorAction SilentlyContinue; throw "Health page did not answer." }
+          Write-Host "Health: $($r.StatusCode) $($r.Content)"
+          if ($r.Content -notmatch $manifest.sha.Substring(0,7)) { throw "Health page does not show the package SHA $($manifest.sha)." }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "Offline install OK: $($manifest.name)"
+
+  # Publish only on main: an immutable GitHub Release (assets and tag cannot change once published).
+  publish:
+    name: Publish the release
+    needs: [package, install-test]
+    if: needs.package.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/pkg
+      - name: Create the release from the reserved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.package.outputs.tag }}
+          NAME: ${{ needs.package.outputs.name }}
+        run: |
+          cd "$RUNNER_TEMP/pkg"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "$NAME" \
+            --notes "Build ${TAG#build-} of ${GITHUB_SHA}. Created by the Release Package workflow (run ${GITHUB_RUN_ID})." \
+            "$NAME.zip" "$NAME.zip.sha256" manifest.json
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "Published $TAG: $NAME.zip"
+
+  # Task 3.9: keep storage bounded; never delete the newest, the deployed or the rollback builds.
+  retention:
+    name: Release retention
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      deployments: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Delete old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_KEEP: ${{ vars.RELEASE_KEEP }}
+        run: bash .github/scripts/retention.sh
+
+  # Task 3.5: if anything after the number was reserved failed, free the number (no package exists).
+  release-number-cleanup:
+    name: Free the build number after a failure
+    needs: [package, install-test, publish]
+    if: failure() && needs.package.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.package.outputs.tag }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::warning::$TAG already has a release; not touched."
+          else
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" && echo "Freed $TAG: no package was published."
+          fi
