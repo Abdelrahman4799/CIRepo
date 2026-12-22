@@ -22,6 +22,9 @@ env:
   WEB_DIST: apps/web/dist
   APP_NAME: cirepo
   HEALTH_PATH: /health
+  DEFAULT_BRANCH: main
+  SONAR_HOST_URL: https://sonarcloud.io
+  DB_CONTEXT: ""
   NX_PARALLEL: "3"                                         # "1" if .NET targets clash in obj/
   # ---- Fixed values ----
   SONAR_SCANNER_VERSION: "12.2.0"
@@ -104,12 +107,12 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           # Main is the Sonar main branch. Other branches need a paid plan and must not overwrite main's analysis.
-          if [[ "$BRANCH" != "main" ]]; then
-            echo "::notice::Dry run on '$BRANCH': Sonar analysis is skipped (branch analysis needs a paid Sonar plan). On main it always runs."
+          if [[ "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
+            echo "::notice::Dry run on '$BRANCH': Sonar analysis is skipped (branch analysis needs a paid Sonar plan). On $DEFAULT_BRANCH it always runs."
             exit 0
           fi
           "$RUNNER_TEMP/sonar/dotnet-sonarscanner" begin /k:"$SONAR_KEY" /o:"$SONAR_ORG" /d:sonar.token="$SONAR_TOKEN" \
-            /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.host.url="$SONAR_HOST_URL" \
             /d:sonar.projectBaseDir="$GITHUB_WORKSPACE" \
             /d:sonar.exclusions="**/node_modules/**,**/dist/**,**/bin/**,**/obj/**,**/Migrations/**" \
             /d:sonar.qualitygate.wait=false
@@ -185,7 +188,8 @@ jobs:
           [[ -n "$ef" ]] || { echo "::error::No Microsoft.EntityFrameworkCore package version in $API_PROJECT."; exit 1; }
           dotnet tool install dotnet-ef --version "$ef" --tool-path "$RUNNER_TEMP/ef"
           dotnet restore "$proj"
-          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent --project "$proj" --output "$RUNNER_TEMP/migrations.sql"
+          ctx=(); [[ -z "$DB_CONTEXT" ]] || ctx=(--context "$DB_CONTEXT")
+          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent --project "$proj" "${ctx[@]}" --output "$RUNNER_TEMP/migrations.sql"
           echo "Migrations in the script: $(grep -c "INSERT INTO \[__EFMigrationsHistory\]" "$RUNNER_TEMP/migrations.sql")"
       - name: Apply to SQL Server, then apply again (must be safe to re-run) (Task 3.4)
         run: |
@@ -242,7 +246,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == "push" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_EVENT_NAME" == "push" ]]; then
             bash .github/scripts/release-number.sh "$GITHUB_SHA"
           else
             echo "Dry run: no build number is used."
@@ -262,7 +266,9 @@ jobs:
           name: package
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
-          retention-days: ${{ steps.number.outputs.tag != '' && 7 || 1 }}
+          # 1 day: the publish job copies it into the release in this run; a failed run leaves no package
+          # behind (the cleanup job below also deletes it).
+          retention-days: 1
       - name: Free the build number if this job failed
         if: failure() && steps.number.outputs.tag != ''
         env:
@@ -362,15 +368,25 @@ jobs:
 
   # Task 3.5: if anything after the number was reserved failed, free the number (no package exists).
   release-number-cleanup:
-    name: Free the build number after a failure
+    name: Clean up after a failure
     needs: [package, install-test, publish]
-    if: failure() && needs.package.outputs.tag != ''
+    if: failure() && needs.package.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: write
     steps:
-      - env:
+      - name: Delete the package of this failed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "package") | .id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "Deleted package artifact $id: no package survives a failed run."
+          done
+      - name: Free the build number
+        if: needs.package.outputs.tag != ''
+        env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.package.outputs.tag }}
         run: |

@@ -1,0 +1,57 @@
+# CI-Kit: PR Gate re-check (Linear CI/CD milestone M2, override path).
+# After a human approves (or an approval is dismissed), re-run the PR's latest "PR Gate" run, so the
+# Engineering overrides (api-breaking-approved / contract-migration) are evaluated again in the SAME
+# check suite that GitHub uses for the required "pr-gate" check. A separate run would leave the
+# earlier failed "pr-gate" in place and the PR would stay blocked.
+# Bot reviews (e.g. Gitar) and comment-only reviews never trigger anything.
+name: PR Gate re-check
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-recheck-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  recheck:
+    name: Re-run PR Gate after a review
+    if: >-
+      github.event.review.user.type != 'Bot' &&
+      (github.event.review.state == 'approved' || github.event.action == 'dismissed')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run the latest PR Gate run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          latest() { gh api "repos/$REPO/actions/workflows/pr-gate.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=1" \
+                       --jq '.workflow_runs[0] | select(.) | "\(.id) \(.status) \(.conclusion)"'; }
+          read -r id status conclusion <<<"$(latest)" || true
+          [[ -n "${id:-}" ]] || { echo "No PR Gate run for $HEAD_SHA yet: nothing to re-run."; exit 0; }
+          # A run still in progress may have checked the approval before it existed: wait for it.
+          for _ in $(seq 1 70); do
+            [[ "$status" == "completed" ]] && break
+            sleep 30; read -r id status conclusion <<<"$(latest)"
+          done
+          [[ "$status" == "completed" ]] || { echo "::error::PR Gate run $id did not finish in time."; exit 1; }
+          if [[ "$ACTION" == "dismissed" ]]; then
+            echo "Approval dismissed: re-running all jobs of PR Gate run $id."
+            gh api -X POST "repos/$REPO/actions/runs/$id/rerun" --silent
+          elif [[ "$conclusion" == "success" ]]; then
+            echo "PR Gate run $id already passed: nothing to do."
+          else
+            echo "PR Gate run $id ended '$conclusion': re-running its failed jobs with the new approval."
+            gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" --silent
+          fi

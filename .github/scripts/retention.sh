@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # M3 / Task 3.9: keep at most RELEASE_KEEP build releases (default 10).
-# Never deletes: the newest build, or any build whose commit is one of the last 2 successful
-# deployments of any GitHub environment (the deployed build and its rollback target).
+# Never deletes: the newest build, or any build whose commit is one of the last 2 deployments that
+# ever reached "success" in any GitHub environment (the deployed build and its rollback target).
+# GitHub marks the older deployment "inactive" when a newer one succeeds, so the latest status alone
+# is not enough: the whole status history of each deployment is checked.
 set -euo pipefail
 repo="$GITHUB_REPOSITORY"; keep="${RELEASE_KEEP:-}"; keep="${keep:-10}"
 [[ "$keep" =~ ^[0-9]+$ && "$keep" -ge 1 ]] || { echo "::error::RELEASE_KEEP must be a number >= 1."; exit 1; }
@@ -10,8 +12,8 @@ protected=""
 for env in $(gh api "repos/$repo/environments" --jq '.environments[].name' 2>/dev/null || true); do
   n=0
   for d in $(gh api "repos/$repo/deployments?environment=$env&per_page=50" --jq '.[] | "\(.id):\(.sha)"'); do
-    state=$(gh api "repos/$repo/deployments/${d%%:*}/statuses?per_page=1" --jq '.[0].state // ""')
-    if [[ "$state" == "success" ]]; then
+    ok=$(gh api "repos/$repo/deployments/${d%%:*}/statuses?per_page=100" --jq 'any(.[]; .state == "success")')
+    if [[ "$ok" == "true" ]]; then
       protected+=" ${d##*:}"; echo "Protected: ${d##*:} (environment $env)"
       n=$((n + 1)); (( n >= 2 )) && break
     fi

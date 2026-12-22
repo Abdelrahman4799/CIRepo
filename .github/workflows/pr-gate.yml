@@ -8,9 +8,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review]
-  # Re-evaluate the Engineering-approval overrides (OpenAPI / migrations) after a review.
-  pull_request_review:
-    types: [submitted, dismissed]
+# Reviews do NOT start this workflow. pr-gate-recheck.yml re-runs the PR's latest run of this
+# workflow after a human approval, so the required "pr-gate" result stays in one place.
 
 # Task 2.6: least privilege, no deploy credentials anywhere in this workflow.
 permissions:
@@ -26,6 +25,8 @@ env:
   API_DIR: apps/api
   API_SOLUTION: apps/api/CiRepo.Api.slnx
   API_PROJECT: apps/api/src/CiRepo.Api/CiRepo.Api.csproj
+  SONAR_HOST_URL: https://sonarcloud.io
+  TICKET_REGEX: '[A-Z][A-Z0-9]*-[0-9]+'
   NX_PARALLEL: "3"                                         # set "1" if .NET targets clash in obj/ ("file is being used by another process")
   # ---- Fixed values ----
   SONAR_SCANNER_VERSION: "12.2.0"
@@ -46,7 +47,7 @@ jobs:
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
-          regex='^(feat|fix|chore|ci|docs)\([A-Z][A-Z0-9]*-[0-9]+\): .+$'
+          regex='^(feat|fix|chore|ci|docs)\(('"$TICKET_REGEX"')\): .+$'
           if [[ "$TITLE" =~ $regex ]]; then
             echo "Title OK: $TITLE"
           else
@@ -157,7 +158,7 @@ jobs:
           SONAR_KEY: ${{ vars.SONAR_PROJECT_KEY }}
         run: |
           "$RUNNER_TEMP/sonar/dotnet-sonarscanner" begin /k:"$SONAR_KEY" /o:"$SONAR_ORG" /d:sonar.token="$SONAR_TOKEN" \
-            /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.host.url="$SONAR_HOST_URL" \
             /d:sonar.projectBaseDir="$GITHUB_WORKSPACE" \
             /d:sonar.exclusions="**/node_modules/**,**/dist/**,**/bin/**,**/obj/**,**/Migrations/**" \
             /d:sonar.qualitygate.wait=false
@@ -225,9 +226,10 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'api-breaking-approved') }}
         run: |
-          if [[ "$HAS_LABEL" != "true" ]]; then
+          # Labels are read live: a re-run (pr-gate-recheck.yml) keeps the event of the first run.
+          labels=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')
+          if ! grep -qx 'api-breaking-approved' <<<"$labels"; then
             echo "::error::Breaking API change. Add label 'api-breaking-approved' and get an Engineering approval."
             exit 1
           fi
@@ -258,9 +260,10 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'contract-migration') }}
         run: |
-          if [[ "$HAS_LABEL" != "true" ]]; then
+          # Labels are read live: a re-run (pr-gate-recheck.yml) keeps the event of the first run.
+          labels=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')
+          if ! grep -qx 'contract-migration' <<<"$labels"; then
             echo "::error::Migration is not expand-only. Add label 'contract-migration' and get an Engineering approval."
             exit 1
           fi
