@@ -171,7 +171,12 @@ jobs:
             description = "$env:IN_MODE $env:PACKAGE"
             payload = @{ package = $env:PACKAGE; sha = $env:SHA; mode = $env:IN_MODE; run = $env:GITHUB_RUN_ID }
           } | ConvertTo-Json -Depth 5 -Compress
-          $id = $body | gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments" --input - --jq '.id'
+          # Via a file, not a pipe: Windows PowerShell's pipe to a native program is not reliable on the
+          # runner service (GitHub answered "Problems parsing JSON" to a piped body).
+          $bodyFile = Join-Path $env:RUNNER_TEMP 'deployment-body.json'
+          [IO.File]::WriteAllText($bodyFile, $body, (New-Object Text.UTF8Encoding $false))
+          $id = gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments" --input $bodyFile --jq '.id'
+          Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue
           if ($LASTEXITCODE -ne 0 -or -not $id) { Write-Host "::error::Could not create the deployment record."; exit 1 }
           gh api -X POST "repos/$env:GITHUB_REPOSITORY/deployments/$id/statuses" -f state=in_progress `
             -f log_url="$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" | Out-Null
