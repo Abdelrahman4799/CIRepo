@@ -1,0 +1,10 @@
+# TEST ONLY (M4 test T9): a pull request trying to use the qa deploy runner. The runner guard must refuse it.
+name: T9 probe
+on: pull_request
+permissions: {}
+jobs:
+  probe:
+    runs-on: [self-hosted, deploy-qa]
+    steps:
+      - run: Set-Content C:\t9-ran.txt "a PR job ran on the deploy runner"
+        shell: powershell
