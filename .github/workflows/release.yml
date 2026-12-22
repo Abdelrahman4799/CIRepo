@@ -21,7 +21,7 @@ env:
   API_PROJECT: apps/api/src/CiRepo.Api/CiRepo.Api.csproj
   WEB_DIST: apps/web/dist
   APP_NAME: cirepo
-  HEALTH_PATH: /health                                     # must answer 200 and show the commit SHA (M4 task 4.9)
+  HEALTH_PATH: /health
   NX_PARALLEL: "3"                                         # "1" if .NET targets clash in obj/
   # ---- Fixed values ----
   SONAR_SCANNER_VERSION: "12.2.0"
