@@ -133,6 +133,7 @@ function Switch-Release([string]$target) {
     & robocopy $src (Join-Path $current $part) /MIR /XF app_offline.htm /R:10 /W:3 /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying $part of $target into $current failed (robocopy $LASTEXITCODE): files may still be locked." }
   }
+  $global:LASTEXITCODE = 0      # robocopy 1-7 = success; do not let it become the step's exit code
   Set-Content (Join-Path $current 'release.txt') $target
   Remove-Item $offline
   Write-Host "Switched IIS site $env:CI_KIT_SITE to $target"
@@ -272,3 +273,5 @@ try {
   }
 }
 finally { $lock.Close() }
+# Success: only a thrown error above ends this script with a failure.
+exit 0
