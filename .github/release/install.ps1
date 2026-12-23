@@ -6,9 +6,9 @@
   1. Checks the zip against <zip>.sha256 when that file is next to it.
   2. Unpacks to a temp folder and checks every file against SHA256SUMS.
   3. Moves the package to <InstallRoot>\releases\<package name>. An installed package is never overwritten.
-  4. Server config lives in <InstallRoot>\config. On first install it is created from the template
-     (fill in the __SET_ON_SERVER__ values). It is then copied into the release's app folder.
-  Prints the path of the installed release. Switching traffic to it is the deploy step (M4).
+  The package config holds ${NAME} variables (no secrets). The M4 deploy (.github/deploy/deploy.ps1) fills
+  them from the environment's own credentials file and switches traffic to the release.
+  Prints the path of the installed release.
 
 .EXAMPLE
   .\install.ps1 -Package D:\drop\cirepo-build-12-1a2b3c4.zip -InstallRoot D:\apps\cirepo
@@ -54,16 +54,6 @@ Write-Host "All files match SHA256SUMS."
 New-Item -ItemType Directory -Force -Path $releases | Out-Null
 Move-Item $unpacked $target
 Remove-Item $tmp -Recurse -Force
-
-$config = Join-Path $InstallRoot 'config'
-New-Item -ItemType Directory -Force -Path $config | Out-Null
-$serverConfig = Join-Path $config 'appsettings.Production.json'
-$template = Join-Path $target 'config\appsettings.Production.template.json'
-if (-not (Test-Path $serverConfig) -and (Test-Path $template)) {
-  Copy-Item $template $serverConfig
-  Write-Warning "Created $serverConfig from the template. Replace every __SET_ON_SERVER__ value before going live."
-}
-if (Test-Path $serverConfig) { Copy-Item $serverConfig (Join-Path $target 'app\appsettings.Production.json') -Force }
 
 Write-Host "Installed $name to $target"
 $target

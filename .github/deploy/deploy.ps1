@@ -1,0 +1,251 @@
+<#
+.SYNOPSIS
+  CI-Kit M4 - deploy or roll back one environment on its Windows server. Runs on that environment's
+  self-hosted runner (non-admin, own virtual account). Never builds anything.
+
+.DESCRIPTION
+  -Mode deploy   (tasks 4.6-4.8, 4.11)
+     1. install the pre-built package (checksums checked)   -> releases\<package>
+     2. back up the database (COPY_ONLY, CHECKSUM)            -> backups\  (required with -RequireBackup)
+     3. apply db\migrations.sql BEFORE switching the app. On failure: stop, the old app keeps running;
+        if the schema changed (partly applied), restore the backup from step 2.
+     4. switch IIS to the new release (junction 'current' + app_offline restart), then poll the health
+        page until it shows the new SHA. On timeout: switch back to the previous release, print logs, fail.
+     5. record the verified deploy in deployments.json, then clean up old releases and backups
+        (never the current or the rollback build).
+  -Mode rollback (task 4.10)
+     Re-activates an earlier build that is still on the server and had a verified deploy. No database
+     restore: data written after the release is kept. Same health check and automatic switch-back.
+
+  Server settings come from the runner's .env (written by server\setup-environment.ps1):
+  CI_KIT_ENV_ROOT, CI_KIT_SITE, CI_KIT_PORT. Credentials come from THIS environment's file
+  <env root>\secrets\credentials.json (only this runner can read it). The package config holds ${NAME}
+  variables; step 1 fills them from that file into the release's app\appsettings.Production.json and stops
+  if any variable has no value. SQL work uses the environment's deploy login, the app its app login.
+#>
+param(
+  [ValidateSet('deploy','rollback')][string]$Mode = 'deploy',
+  [string]$Package,                       # deploy: path to <name>.zip (with <name>.zip.sha256 next to it)
+  [int]$Build,                            # rollback: build number to re-activate
+  [Parameter(Mandatory)][string]$HealthPath,
+  [int]$HealthTimeoutSec = 90,
+  [int]$KeepReleases = 5,
+  [int]$KeepBackups = 5,
+  [switch]$RequireBackup,
+  [switch]$SkipIfOlder                    # qa auto-deploy: never go back to an older build than the one running
+)
+$ErrorActionPreference = 'Stop'
+$root   = $env:CI_KIT_ENV_ROOT
+$port   = $env:CI_KIT_PORT
+foreach ($v in 'CI_KIT_ENV_ROOT','CI_KIT_SITE','CI_KIT_PORT') {
+  if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v is not set: run server\setup-environment.ps1 for this runner." }
+}
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + $env:Path
+$current  = Join-Path $root 'current'
+$releases = Join-Path $root 'releases'
+$backups  = Join-Path $root 'backups'
+$stateFile = Join-Path $root 'deployments.json'
+$credFile = Join-Path $root 'secrets\credentials.json'
+if (-not (Test-Path $credFile)) { throw "No credentials file for this environment: $credFile (run server\setup-environment.ps1)." }
+$creds = Get-Content $credFile -Raw | ConvertFrom-Json
+$db = $creds.DB_NAME; $sqlSrv = $creds.DB_SERVER
+$env:SQLCMDPASSWORD = $creds.DB_DEPLOY_PASSWORD      # sqlcmd reads it from here: never on a command line
+$sqlAuth = @('-U', $creds.DB_DEPLOY_USER)
+
+function Write-Step($m) { Write-Host "==> $m" }
+function Invoke-Sql([string]$Query, [string]$Database = $db) {
+  $out = & sqlcmd -S $sqlSrv @sqlAuth -C -b -d $Database -h -1 -W -Q "SET NOCOUNT ON; $Query" 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "SQL failed: $Query`n$($out -join "`n")" }
+  ($out | Where-Object { $_ -ne '' }) -join "`n"
+}
+function Get-SchemaFingerprint {
+  # Tables, columns, types, indexes, foreign keys and applied migrations: any partial change alters this hash.
+  $rows = Invoke-Sql ("SELECT CONCAT(t.name,'.',c.name,':',ty.name,':',c.max_length,':',c.is_nullable) FROM sys.tables t " +
+    "JOIN sys.columns c ON c.object_id=t.object_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id " +
+    "UNION ALL SELECT CONCAT('ix:',OBJECT_NAME(object_id),'.',name) FROM sys.indexes WHERE name IS NOT NULL AND OBJECTPROPERTY(object_id,'IsUserTable')=1 " +
+    "UNION ALL SELECT CONCAT('fk:',name) FROM sys.foreign_keys ORDER BY 1")
+  if ((Invoke-Sql "SELECT CASE WHEN OBJECT_ID('__EFMigrationsHistory') IS NULL THEN 0 ELSE 1 END") -eq '1') {
+    $rows += "`n" + (Invoke-Sql "SELECT MigrationId FROM __EFMigrationsHistory ORDER BY 1")
+  }
+  $bytes = [Text.Encoding]::UTF8.GetBytes($rows)
+  -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+}
+function Write-AppConfig([string]$release) {
+  # Fill the ${NAME} variables of the package's config template from this environment's credentials.
+  $tpl = Join-Path $release 'config\appsettings.Production.template.json'
+  if (-not (Test-Path $tpl)) { throw "The package has no config template: $tpl" }
+  $text = Get-Content $tpl -Raw
+  $names = @([regex]::Matches($text, '\$\{([A-Za-z0-9_]+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  $missing = @($names | Where-Object { -not $creds.PSObject.Properties[$_] })
+  if ($missing) { throw "Credentials file has no value for: $($missing -join ', ') (add them to $credFile)." }
+  foreach ($n in $names) {
+    $v = ([string]$creds.$n | ConvertTo-Json).Trim('"')     # JSON-escaped, without the quotes
+    $text = $text.Replace("`${$n}", $v)
+  }
+  if ($text -match '__SET_ON_SERVER__') { throw 'The package config still has __SET_ON_SERVER__ values: this package is older than the ${...} variables (CI-Kit M4).' }
+  Set-Content -Path (Join-Path $release 'app\appsettings.Production.json') -Value $text -Encoding UTF8
+  Write-Host "Config: filled $($names.Count) variable(s) for $env:CI_KIT_SITE ($($names -join ', '))"
+}
+function Get-State {
+  if (Test-Path $stateFile) { @(Get-Content $stateFile -Raw | ConvertFrom-Json) } else { @() }
+}
+function Add-State($entry) {
+  $all = @(Get-State) + $entry
+  ConvertTo-Json -InputObject @($all) -Depth 4 | Set-Content $stateFile -Encoding UTF8
+}
+function Get-CurrentRelease {
+  $item = Get-Item $current -ErrorAction SilentlyContinue
+  if ($item -and $item.Target) { @($item.Target)[0] } else { $null }
+}
+function Get-ReleaseSha([string]$release) {
+  $m = Join-Path $release 'manifest.json'
+  if (Test-Path $m) { (Get-Content $m -Raw | ConvertFrom-Json).sha } else { $null }
+}
+function Switch-Release([string]$target) {
+  # Stop the running app with app_offline.htm, repoint the 'current' junction, start it again.
+  $offline = '<html><body>Updating, back in a moment.</body></html>'
+  $old = Join-Path $current 'app\app_offline.htm'
+  if (Test-Path (Join-Path $current 'app')) { Set-Content $old $offline; Start-Sleep -Seconds 3 }
+  cmd /c rmdir "$current" | Out-Null
+  cmd /c mklink /J "$current" "$target" | Out-Null
+  if (-not (Test-Path (Join-Path $current 'app'))) { throw "Switch failed: $current -> $target" }
+  Remove-Item $old -ErrorAction SilentlyContinue                 # old release folder (if it held one)
+  $new = Join-Path $current 'app\app_offline.htm'
+  Set-Content $new $offline; Start-Sleep -Seconds 2; Remove-Item $new  # make the module restart the app
+  Write-Host "Switched IIS site $env:CI_KIT_SITE to $target"
+}
+function Wait-Health([string]$sha, [int]$timeout) {
+  $url = "http://localhost:$port$HealthPath"
+  $deadline = (Get-Date).AddSeconds($timeout)
+  $last = ''
+  while ((Get-Date) -lt $deadline) {
+    try {
+      $r = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 10
+      $last = "$($r.StatusCode) $($r.Content)"
+      if ($r.StatusCode -eq 200 -and $r.Content -match [regex]::Escape($sha)) { Write-Host "Health OK: $url -> $($r.Content)"; return $true }
+    } catch { $last = $_.Exception.Message }
+    Start-Sleep -Seconds 3
+  }
+  Write-Host "::error::Health check did not show $sha within $timeout s at $url. Last answer: $last"
+  $false
+}
+function Show-Logs {
+  Write-Host '::group::Server logs (last 20 IIS / ASP.NET Core Module events)'
+  try {
+    Get-WinEvent -LogName Application -MaxEvents 200 |
+      Where-Object { $_.ProviderName -match 'AspNetCore|IIS|\.NET Runtime|Application Error' -and $_.TimeCreated -gt (Get-Date).AddMinutes(-15) } |
+      Select-Object -First 20 | ForEach-Object { Write-Host "[$($_.TimeCreated)] $($_.ProviderName): $($_.Message)" }
+  } catch { Write-Host "Could not read the event log: $_" }
+  Write-Host '::endgroup::'
+}
+function Invoke-Activate([string]$target, [string]$sha) {
+  # Switch to $target and verify; on failure switch back to the previous release automatically.
+  $previous = Get-CurrentRelease
+  $previousSha = if ($previous) { Get-ReleaseSha $previous } else { $null }
+  Switch-Release $target
+  if (Wait-Health $sha $HealthTimeoutSec) { return $previous }
+  Show-Logs
+  if ($previous) {
+    Write-Step "Switching back to the previous release: $previous"
+    Switch-Release $previous
+    if ($previousSha) {
+      if (Wait-Health $previousSha $HealthTimeoutSec) { Write-Host "Previous release $previousSha is serving again." }
+      else { Write-Host '::error::The previous release did not come back healthy either: check the server.' }
+    }
+  }
+  throw "Release $sha failed its health check; switched back to the previous release."
+}
+function Invoke-Cleanup {
+  # Task 4.11: keep the newest N releases and backups; never the current or the rollback release.
+  $cur = Get-CurrentRelease
+  $verified = @(Get-State | Where-Object { $_.status -eq 'verified' } | Sort-Object { [datetime]$_.time } -Descending | Select-Object -ExpandProperty release -Unique)
+  $protect = @($cur) + @($verified | Select-Object -First 2)
+  $all = Get-ChildItem $releases -Directory | Sort-Object { [int](($_.Name -split '-build-')[1] -split '-')[0] } -Descending
+  $keep = @($all | Select-Object -First $KeepReleases | ForEach-Object FullName) + $protect
+  foreach ($d in $all) {
+    if ($keep -notcontains $d.FullName) { Remove-Item $d.FullName -Recurse -Force; Write-Host "Removed old release $($d.Name)" }
+  }
+  Get-ChildItem $backups -Filter *.bak | Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepBackups |
+    ForEach-Object { Remove-Item $_.FullName -Force; Write-Host "Removed old backup $($_.Name)" }
+  Write-Host "Kept releases: $((Get-ChildItem $releases -Directory).Name -join ', ')"
+}
+
+# One deploy at a time on this environment, even if two jobs ever reached the server together.
+$lock = [IO.File]::Open((Join-Path $root 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+  if ($Mode -eq 'deploy') {
+    if (-not $Package -or -not (Test-Path $Package)) { throw "Package not found: $Package (deploys never rebuild; publish the release first)." }
+    $name = [IO.Path]::GetFileNameWithoutExtension($Package)
+    $target = Join-Path $releases $name
+
+    Write-Step "1/5 Install $name"
+    if (Test-Path $target) { Write-Host "Already on the server: $target" }
+    else {
+      $tmp = Join-Path $env:RUNNER_TEMP ("inst-" + [guid]::NewGuid())
+      New-Item -ItemType Directory -Path $tmp | Out-Null
+      Expand-Archive -Path $Package -DestinationPath $tmp
+      $installer = Join-Path $tmp "$name\install.ps1"
+      $target = (& $installer -Package $Package -InstallRoot $root | Select-Object -Last 1)
+      Remove-Item $tmp -Recurse -Force
+    }
+    $manifest = Get-Content (Join-Path $target 'manifest.json') -Raw | ConvertFrom-Json
+    $sha = $manifest.sha
+    if ($SkipIfOlder) {
+      $running = Get-State | Where-Object { $_.status -eq 'verified' } | Select-Object -Last 1
+      if ($running -and [int]$running.build -gt [int]$manifest.build) {
+        Write-Host "::notice::Skipped: build $($running.build) is already running here, newer than build $($manifest.build)."
+        if ($env:GITHUB_OUTPUT) { 'skipped=true' | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT }
+        return
+      }
+    }
+    Write-AppConfig $target
+
+    Write-Step "2/5 Back up database $db"
+    $bak = Join-Path $backups ("{0}-before-build-{1}-{2:yyyyMMdd-HHmmss}.bak" -f $db, $manifest.build, (Get-Date))
+    try {
+      Invoke-Sql "BACKUP DATABASE [$db] TO DISK = N'$bak' WITH COPY_ONLY, INIT, CHECKSUM;" 'master' | Out-Null
+      Write-Host "Backup: $bak"
+    } catch {
+      if ($RequireBackup) { throw "Pre-deploy backup failed (required here): $_" }
+      Write-Host "::warning::Backup failed (not required on this environment): $_"; $bak = $null
+    }
+
+    Write-Step '3/5 Apply SQL migrations (the old app is still serving)'
+    $before = Get-SchemaFingerprint
+    $out = & sqlcmd -S $sqlSrv @sqlAuth -C -b -d $db -I -i (Join-Path $target 'db\migrations.sql') 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host ($out -join "`n")
+      $after = Get-SchemaFingerprint
+      if ($after -ne $before -and $bak) {
+        Write-Step 'Migrations were partly applied: restoring the pre-deploy backup'
+        Invoke-Sql "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; RESTORE DATABASE [$db] FROM DISK = N'$bak' WITH REPLACE, CHECKSUM; ALTER DATABASE [$db] SET MULTI_USER;" 'master' | Out-Null
+        Write-Host "Restored $bak"
+      } elseif ($after -ne $before) { Write-Host '::error::Schema changed and there is no backup to restore.' }
+      else { Write-Host 'Schema unchanged: nothing to restore.' }
+      Add-State @{ build = $manifest.build; sha = $sha; release = $target; time = (Get-Date).ToString('o'); status = 'failed-migrations' }
+      throw 'Migrations failed: the app was not switched, the previous release keeps serving.'
+    }
+    Write-Host 'Migrations applied.'
+
+    Write-Step "4/5 Switch to build $($manifest.build) and check health"
+    try { Invoke-Activate $target $sha | Out-Null }
+    catch { Add-State @{ build = $manifest.build; sha = $sha; release = $target; time = (Get-Date).ToString('o'); status = 'failed-health' }; throw }
+    Add-State @{ build = $manifest.build; sha = $sha; release = $target; time = (Get-Date).ToString('o'); status = 'verified' }
+
+    Write-Step '5/5 Clean up old releases and backups'
+    Invoke-Cleanup
+    Write-Host "DEPLOYED build $($manifest.build) ($sha) to $env:CI_KIT_SITE"
+  }
+  else {
+    $entry = Get-State | Where-Object { $_.status -eq 'verified' -and [int]$_.build -eq $Build } | Select-Object -Last 1
+    if (-not $entry) { throw "Build $Build has no verified deploy on this environment; only verified builds can be rolled back to." }
+    if (-not (Test-Path $entry.release)) { throw "Build $Build is no longer on the server ($($entry.release))." }
+    if ((Get-CurrentRelease) -eq $entry.release) { throw "Build $Build is already the running release." }
+    Write-Step "Roll back to build $Build (no database restore; data written since is kept)"
+    Write-AppConfig $entry.release                 # current credentials of this environment
+    Invoke-Activate $entry.release $entry.sha | Out-Null
+    Add-State @{ build = [int]$Build; sha = $entry.sha; release = $entry.release; time = (Get-Date).ToString('o'); status = 'verified'; rollback = $true }
+    Write-Host "ROLLED BACK to build $Build ($($entry.sha)) on $env:CI_KIT_SITE"
+  }
+}
+finally { $lock.Close() }

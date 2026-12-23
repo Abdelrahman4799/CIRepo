@@ -44,13 +44,19 @@ if [[ ! -f "$stage/app/$entry" ]]; then
 fi
 [[ -n "$entry" && -f "$stage/app/$entry" ]] || { echo "::error::No app executable found in the publish output."; exit 1; }
 
-# --- Config: no secrets in the package. Development settings are dropped; connection strings and
-# secret-like keys are replaced with a placeholder in the app copy AND in the templates.
+# --- Config: no secrets in the package. Development settings are dropped. Every connection string and
+# every secret-like key becomes a ${NAME} variable, in the app copy AND in the template. Each server fills
+# them from its own environment credentials file at deploy time (CI-Kit M4, .github/deploy/deploy.ps1):
+#   ConnectionStrings:*  -> Server=${DB_SERVER};Database=${DB_NAME};User Id=${DB_APP_USER};Password=${DB_APP_PASSWORD};...
+#   Jwt:Secret           -> ${JWT__SECRET}   (the setting's path in capitals, joined with __)
 rm -f "$stage/app"/appsettings.Development.json
-scrub='walk(if type == "object" then with_entries(
-          if (.key | test("password|passwd|pwd|secret|token|apikey|api_key|clientsecret|privatekey|connectionstring"; "i")) and (.value | type == "string")
-          then .value = "__SET_ON_SERVER__" else . end) else . end)
-        | if has("ConnectionStrings") then .ConnectionStrings |= map_values("__SET_ON_SERVER__") else . end'
+scrub='def var($p): "${" + ($p | map(tostring | ascii_upcase) | join("__")) + "}";
+  reduce (paths(type == "string")) as $p (.;
+    if ($p | length) == 2 and $p[0] == "ConnectionStrings" then
+      setpath($p; "Server=${DB_SERVER};Database=${DB_NAME};User Id=${DB_APP_USER};Password=${DB_APP_PASSWORD};TrustServerCertificate=True")
+    elif ($p[-1] | tostring | test("password|passwd|pwd|secret|token|apikey|api_key|clientsecret|privatekey|connectionstring"; "i")) then
+      setpath($p; var($p))
+    else . end)'
 for f in "$stage/app"/appsettings*.json; do
   [[ -f "$f" ]] || continue
   jq "$scrub" "$f" > "$f.tmp" && mv "$f.tmp" "$f"

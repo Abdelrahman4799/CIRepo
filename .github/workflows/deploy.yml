@@ -1,0 +1,48 @@
+# CI-Kit M4 - every green release on main deploys to qa automatically (task 4.2). No manual step.
+name: Deploy to qa
+
+on:
+  workflow_run:
+    workflows: [Release Package]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:                 # re-deploy an existing build to qa by hand
+    inputs:
+      build: { description: 'Build number N (release build-N)', required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  find-build:
+    name: Find the release of this merge
+    # Only a successful release on main deploys; a failed main build never reaches qa.
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.f.outputs.build }}
+    steps:
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_BUILD: ${{ inputs.build }}
+        run: |
+          if [[ -n "$INPUT_BUILD" ]]; then echo "build=$INPUT_BUILD" >> "$GITHUB_OUTPUT"; exit 0; fi
+          tag=$(gh api "repos/$REPO/git/matching-refs/tags/build-" --jq ".[] | select(.object.sha == \"$HEAD_SHA\") | .ref" | sed 's#refs/tags/##' | sort -t- -k2 -n | tail -1)
+          [[ -n "$tag" ]] || { echo "::error::No build-N tag for $HEAD_SHA: the release did not publish a package."; exit 1; }
+          echo "build=${tag#build-}" >> "$GITHUB_OUTPUT"
+          echo "Release $tag ($HEAD_SHA) -> qa"
+
+  qa:
+    needs: find-build
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: qa
+      build: ${{ needs.find-build.outputs.build }}
+      skip_if_older: ${{ github.event_name == 'workflow_run' }}
+    permissions:
+      contents: read
+      deployments: write
