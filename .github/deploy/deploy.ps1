@@ -194,7 +194,8 @@ function Invoke-Cleanup {
   foreach ($d in $all) {
     if ($keep -notcontains $d.FullName) {
       $why = if ($verified -contains $d.FullName) { 'old' } else { 'never passed a deploy here' }
-      Remove-Item $d.FullName -Recurse -Force; Write-Host "Removed release $($d.Name) ($why)"
+      try { Remove-Item $d.FullName -Recurse -Force -ErrorAction Stop; Write-Host "Removed release $($d.Name) ($why)" }
+      catch { Write-Host "::warning::Could not remove release $($d.Name): $($_.Exception.Message)" }
     }
   }
   Get-ChildItem $backups -Filter *.bak | Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepBackups |
@@ -219,6 +220,10 @@ try {
       $installer = Join-Path $tmp "$name\install.ps1"
       $target = (& $installer -Package $Package -InstallRoot $root | Select-Object -Last 1)
       Remove-Item $tmp -Recurse -Force
+      # The release was moved from the runner temp folder and kept that folder's permissions: give it the
+      # environment folder's (inherited) permissions, so the app pool can read it and clean-up can remove it.
+      & icacls $target /reset /T /C /Q | Out-Null
+      $global:LASTEXITCODE = 0
     }
     $manifest = Get-Content (Join-Path $target 'manifest.json') -Raw | ConvertFrom-Json
     $sha = $manifest.sha
@@ -265,7 +270,8 @@ try {
     Add-State @{ build = $manifest.build; sha = $sha; release = $target; time = (Get-Date).ToString('o'); status = 'verified' }
 
     Write-Step '5/5 Clean up old releases and backups'
-    Invoke-Cleanup
+    # The release is already live and verified: a clean-up problem is reported, never fails the deploy.
+    try { Invoke-Cleanup } catch { Write-Host "::warning::Clean-up incomplete: $($_.Exception.Message)" }
     Write-Host "DEPLOYED build $($manifest.build) ($sha) to $env:CI_KIT_SITE"
   }
   else {
