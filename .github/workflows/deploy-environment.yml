@@ -78,7 +78,7 @@ jobs:
                      description = "$env:MODE build-$env:BUILD"; payload = @{ build = [int]$env:BUILD; mode = $env:MODE } } | ConvertTo-Json -Depth 4
           $d = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments" -Headers $h -Body $body -ContentType 'application/json'
           $log = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID"
-          Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/$($d.id)/statuses" -Headers $h -ContentType 'application/json' `
+          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/$($d.id)/statuses" -Headers $h -ContentType 'application/json' `
             -Body (@{ state = 'in_progress'; log_url = $log } | ConvertTo-Json) | Out-Null
           "id=$($d.id)" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
           Write-Host "Deployment $($d.id): $env:MODE build-$env:BUILD ($env:SHA) -> $env:ENV_NAME"
@@ -87,7 +87,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw' }
-          Invoke-WebRequest -UseBasicParsing -Headers $h -OutFile "$env:RUNNER_TEMP\deploy.ps1" `
+          Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Headers $h -OutFile "$env:RUNNER_TEMP\deploy.ps1" `
             -Uri "https://api.github.com/repos/$env:REPO/contents/.github/deploy/deploy.ps1?ref=$env:GITHUB_SHA"
 
       - name: Download the pre-built package (never rebuild)
@@ -95,13 +95,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/releases/tags/build-$env:BUILD" -Headers $h
+          $rel = Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Uri "https://api.github.com/repos/$env:REPO/releases/tags/build-$env:BUILD" -Headers $h
           $dir = Join-Path $env:RUNNER_TEMP 'pkg'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $zip = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
           $sum = $rel.assets | Where-Object { $_.name -eq "$($zip.name).sha256" } | Select-Object -First 1
           if (-not $zip -or -not $sum) { throw "Release build-$env:BUILD is missing its package or checksum." }
           foreach ($a in $zip, $sum) {
-            Invoke-WebRequest -UseBasicParsing -Uri $a.url -OutFile (Join-Path $dir $a.name) `
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Uri $a.url -OutFile (Join-Path $dir $a.name) `
               -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
           }
           $want = ((Get-Content (Join-Path $dir $sum.name) -Raw).Trim() -split '\s+')[0].ToLower()
@@ -129,5 +129,5 @@ jobs:
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
           $body = @{ state = $state; environment_url = "http://localhost:$port"; log_url = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID";
                      description = "$env:MODE build-$env:BUILD $state" } | ConvertTo-Json
-          Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/${{ steps.dep.outputs.id }}/statuses" -Headers $h -Body $body -ContentType 'application/json' | Out-Null
+          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/${{ steps.dep.outputs.id }}/statuses" -Headers $h -Body $body -ContentType 'application/json' | Out-Null
           Write-Host "Deployment ${{ steps.dep.outputs.id }}: $state"

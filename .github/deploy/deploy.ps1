@@ -9,7 +9,7 @@
      2. back up the database (COPY_ONLY, CHECKSUM)            -> backups\  (required with -RequireBackup)
      3. apply db\migrations.sql BEFORE switching the app. On failure: stop, the old app keeps running;
         if the schema changed (partly applied), restore the backup from step 2.
-     4. switch IIS to the new release (junction 'current' + app_offline restart), then poll the health
+     4. switch IIS to the new release (app_offline, copy into 'current', restart), then poll the health
         page until it shows the new SHA. On timeout: switch back to the previous release, print logs, fail.
      5. record the verified deploy in deployments.json, then clean up old releases and backups
         (never the current or the rollback build).
@@ -111,24 +111,30 @@ function Add-State($entry) {
   ConvertTo-Json -InputObject @($all) -Depth 4 | Set-Content $stateFile -Encoding UTF8
 }
 function Get-CurrentRelease {
-  $item = Get-Item $current -ErrorAction SilentlyContinue
-  if ($item -and $item.Target) { @($item.Target)[0] } else { $null }
+  # 'current' is a real folder (IIS serves it); current\release.txt names the release it holds.
+  $marker = Join-Path $current 'release.txt'
+  if (Test-Path $marker) { (Get-Content $marker -Raw).Trim() } else { $null }
 }
 function Get-ReleaseSha([string]$release) {
   $m = Join-Path $release 'manifest.json'
   if (Test-Path $m) { (Get-Content $m -Raw | ConvertFrom-Json).sha } else { $null }
 }
 function Switch-Release([string]$target) {
-  # Stop the running app with app_offline.htm, repoint the 'current' junction, start it again.
-  $offline = '<html><body>Updating, back in a moment.</body></html>'
-  $old = Join-Path $current 'app\app_offline.htm'
-  if (Test-Path (Join-Path $current 'app')) { Set-Content $old $offline; Start-Sleep -Seconds 3 }
-  cmd /c rmdir "$current" | Out-Null
-  cmd /c mklink /J "$current" "$target" | Out-Null
-  if (-not (Test-Path (Join-Path $current 'app'))) { throw "Switch failed: $current -> $target" }
-  Remove-Item $old -ErrorAction SilentlyContinue                 # old release folder (if it held one)
-  $new = Join-Path $current 'app\app_offline.htm'
-  Set-Content $new $offline; Start-Sleep -Seconds 2; Remove-Item $new  # make the module restart the app
+  # IIS keeps serving the fixed folder 'current' (site root = current\app, /ui = current\web).
+  # 1. app_offline.htm stops the app and frees its files  2. copy the release in (robocopy /MIR)
+  # 3. remove app_offline.htm: the ASP.NET Core Module starts the new app on the next request.
+  $offline = Join-Path $current 'app\app_offline.htm'
+  New-Item -ItemType Directory -Force -Path (Join-Path $current 'app'), (Join-Path $current 'web') | Out-Null
+  Set-Content $offline '<html><body>Updating, back in a moment.</body></html>'
+  Start-Sleep -Seconds 5
+  foreach ($part in 'app','web') {
+    $src = Join-Path $target $part
+    if (-not (Test-Path $src)) { New-Item -ItemType Directory -Force -Path $src | Out-Null }
+    & robocopy $src (Join-Path $current $part) /MIR /XF app_offline.htm /R:10 /W:3 /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Copying $part of $target into $current failed (robocopy $LASTEXITCODE): files may still be locked." }
+  }
+  Set-Content (Join-Path $current 'release.txt') $target
+  Remove-Item $offline
   Write-Host "Switched IIS site $env:CI_KIT_SITE to $target"
 }
 function Wait-Health([string]$sha, [int]$timeout) {
