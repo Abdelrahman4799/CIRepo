@@ -180,14 +180,22 @@ function Invoke-Activate([string]$target, [string]$sha) {
   throw "Release $sha failed its health check; switched back to the previous release."
 }
 function Invoke-Cleanup {
-  # Task 4.11: keep the newest N releases and backups; never the current or the rollback release.
+  # Task 4.11: keep the current release, the last 2 verified (rollback) releases and the newest N
+  # releases that passed a deploy here. A release that never passed (failed migrations or health)
+  # is removed first: it can never be rolled back to.
   $cur = Get-CurrentRelease
-  $verified = @(Get-State | Where-Object { $_.status -eq 'verified' } | Sort-Object { [datetime]$_.time } -Descending | Select-Object -ExpandProperty release -Unique)
+  $state = @(Get-State)
+  $verified = @($state | Where-Object { $_.status -eq 'verified' } | Sort-Object { [datetime]$_.time } -Descending | Select-Object -ExpandProperty release -Unique)
   $protect = @($cur) + @($verified | Select-Object -First 2)
-  $all = Get-ChildItem $releases -Directory | Sort-Object { [int](($_.Name -split '-build-')[1] -split '-')[0] } -Descending
-  $keep = @($all | Select-Object -First $KeepReleases | ForEach-Object FullName) + $protect
+  $buildOf = { [int](($_.Name -split '-build-')[1] -split '-')[0] }
+  $all = @(Get-ChildItem $releases -Directory | Sort-Object $buildOf -Descending)
+  $newestVerified = @($all | Where-Object { $verified -contains $_.FullName } | Select-Object -First $KeepReleases | ForEach-Object FullName)
+  $keep = $newestVerified + $protect
   foreach ($d in $all) {
-    if ($keep -notcontains $d.FullName) { Remove-Item $d.FullName -Recurse -Force; Write-Host "Removed old release $($d.Name)" }
+    if ($keep -notcontains $d.FullName) {
+      $why = if ($verified -contains $d.FullName) { 'old' } else { 'never passed a deploy here' }
+      Remove-Item $d.FullName -Recurse -Force; Write-Host "Removed release $($d.Name) ($why)"
+    }
   }
   Get-ChildItem $backups -Filter *.bak | Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepBackups |
     ForEach-Object { Remove-Item $_.FullName -Force; Write-Host "Removed old backup $($_.Name)" }
