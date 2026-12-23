@@ -25,6 +25,7 @@ env:
   DEFAULT_BRANCH: main
   SONAR_HOST_URL: https://sonarcloud.io
   DB_CONTEXT: ""
+  ENV_SETTINGS: "App:PublicUrl"                                         # plain settings set per environment, e.g. App:PublicUrl,Cors:Origins (M4)
   NX_PARALLEL: "3"                                         # "1" if .NET targets clash in obj/
   # ---- Fixed values ----
   SONAR_SCANNER_VERSION: "12.2.0"

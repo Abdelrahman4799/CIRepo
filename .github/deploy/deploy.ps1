@@ -18,10 +18,12 @@
      restore: data written after the release is kept. Same health check and automatic switch-back.
 
   Server settings come from the runner's .env (written by server\setup-environment.ps1):
-  CI_KIT_ENV_ROOT, CI_KIT_SITE, CI_KIT_PORT. Credentials come from THIS environment's file
-  <env root>\secrets\credentials.json (only this runner can read it). The package config holds ${NAME}
-  variables; step 1 fills them from that file into the release's app\appsettings.Production.json and stops
-  if any variable has no value. SQL work uses the environment's deploy login, the app its app login.
+  CI_KIT_ENV_ROOT, CI_KIT_SITE, CI_KIT_PORT. The package config holds ${NAME} variables; step 1 fills them
+  with THIS environment's values into the release's app\appsettings.Production.json (and web\config.json if
+  the package has one) and stops if any variable has no value. Values come from:
+    <env root>\config\settings.json      plain settings such as URLs (ENV_SETTINGS in kit.env)
+    <env root>\secrets\credentials.json  secrets (only this environment's runner can read it)
+  SQL work uses the environment's deploy login, the app its app login.
 #>
 param(
   [ValidateSet('deploy','rollback')][string]$Mode = 'deploy',
@@ -48,6 +50,14 @@ $stateFile = Join-Path $root 'deployments.json'
 $credFile = Join-Path $root 'secrets\credentials.json'
 if (-not (Test-Path $credFile)) { throw "No credentials file for this environment: $credFile (run server\setup-environment.ps1)." }
 $creds = Get-Content $credFile -Raw | ConvertFrom-Json
+# Plain per-environment settings (URLs and the like, not secret): <env root>\config\settings.json.
+$settingsFile = Join-Path $root 'config\settings.json'
+$values = @{}
+if (Test-Path $settingsFile) { (Get-Content $settingsFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $values[$_.Name] = [string]$_.Value } }
+foreach ($prop in $creds.PSObject.Properties) {
+  if ($values.ContainsKey($prop.Name)) { throw "$($prop.Name) is in both settings.json and credentials.json: keep it in one place." }
+  $values[$prop.Name] = [string]$prop.Value
+}
 $db = $creds.DB_NAME; $sqlSrv = $creds.DB_SERVER
 $env:SQLCMDPASSWORD = $creds.DB_DEPLOY_PASSWORD      # sqlcmd reads it from here: never on a command line
 $sqlAuth = @('-U', $creds.DB_DEPLOY_USER)
@@ -70,21 +80,28 @@ function Get-SchemaFingerprint {
   $bytes = [Text.Encoding]::UTF8.GetBytes($rows)
   -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
 }
+function Expand-Variables([string]$text, [string]$what) {
+  # Replace every ${NAME} with this environment's value (JSON-escaped); stop if one has no value.
+  $names = @([regex]::Matches($text, '\$\{([A-Za-z0-9_]+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  $missing = @($names | Where-Object { -not $values.ContainsKey($_) })
+  if ($missing) { throw "No value on this server for: $($missing -join ', ') ($what). Add them to $settingsFile (plain settings) or $credFile (secrets)." }
+  foreach ($n in $names) { $text = $text.Replace("`${$n}", (($values[$n] | ConvertTo-Json).Trim('"'))) }
+  if ($text -match '__SET_ON_SERVER__') { throw "$what still has __SET_ON_SERVER__ values: this package is older than the `${...} variables (CI-Kit M4)." }
+  Write-Host "Config: $what filled $($names.Count) variable(s) for $env:CI_KIT_SITE ($($names -join ', '))"
+  $text
+}
 function Write-AppConfig([string]$release) {
-  # Fill the ${NAME} variables of the package's config template from this environment's credentials.
+  # App: the package's config template -> app\appsettings.Production.json with this environment's values.
   $tpl = Join-Path $release 'config\appsettings.Production.template.json'
   if (-not (Test-Path $tpl)) { throw "The package has no config template: $tpl" }
-  $text = Get-Content $tpl -Raw
-  $names = @([regex]::Matches($text, '\$\{([A-Za-z0-9_]+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-  $missing = @($names | Where-Object { -not $creds.PSObject.Properties[$_] })
-  if ($missing) { throw "Credentials file has no value for: $($missing -join ', ') (add them to $credFile)." }
-  foreach ($n in $names) {
-    $v = ([string]$creds.$n | ConvertTo-Json).Trim('"')     # JSON-escaped, without the quotes
-    $text = $text.Replace("`${$n}", $v)
+  Set-Content -Path (Join-Path $release 'app\appsettings.Production.json') -Encoding UTF8 -Value (Expand-Variables (Get-Content $tpl -Raw) 'app config')
+  # Web: a runtime config file (web\config.json) is filled the same way, when the package has one.
+  $web = Join-Path $release 'web\config.json'
+  if (Test-Path $web) {
+    $webTpl = Join-Path $release 'web\config.template.json'
+    if (-not (Test-Path $webTpl)) { Copy-Item $web $webTpl }
+    Set-Content -Path $web -Encoding UTF8 -Value (Expand-Variables (Get-Content $webTpl -Raw) 'web config.json')
   }
-  if ($text -match '__SET_ON_SERVER__') { throw 'The package config still has __SET_ON_SERVER__ values: this package is older than the ${...} variables (CI-Kit M4).' }
-  Set-Content -Path (Join-Path $release 'app\appsettings.Production.json') -Value $text -Encoding UTF8
-  Write-Host "Config: filled $($names.Count) variable(s) for $env:CI_KIT_SITE ($($names -join ', '))"
 }
 function Get-State {
   if (Test-Path $stateFile) { @(Get-Content $stateFile -Raw | ConvertFrom-Json) } else { @() }

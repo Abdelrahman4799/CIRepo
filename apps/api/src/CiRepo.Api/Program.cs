@@ -11,9 +11,10 @@ var app = builder.Build();
 
 app.MapOpenApi();
 
-// Health: reports the commit SHA of the running build (used by deploy checks later).
+// Health: reports the commit SHA of the running build (deploy checks) and the environment's public URL
+// (App:PublicUrl, filled per environment at deploy time) so each environment shows its own settings.
 app.MapGet("/health", (IConfiguration config) =>
-    Results.Ok(new HealthResponse("ok", config["Build:Sha"] ?? "dev")))
+    Results.Ok(new HealthResponse("ok", config["Build:Sha"] ?? "dev", config["App:PublicUrl"])))
     .WithName("GetHealth");
 
 app.MapGet("/api/items", async (AppDbContext db) =>
@@ -30,8 +31,6 @@ app.MapPost("/api/items", async (CreateItemRequest request, AppDbContext db) =>
 .WithName("CreateItem");
 
 app.Run();
-
-public record HealthResponse(string Status, string Sha);
 
 public record CreateItemRequest(string Name);
 

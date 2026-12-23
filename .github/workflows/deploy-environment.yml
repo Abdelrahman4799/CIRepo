@@ -47,7 +47,7 @@ jobs:
   deploy:
     name: ${{ inputs.mode }} build ${{ inputs.build }} on ${{ inputs.environment }}
     needs: resolve
-    runs-on: [self-hosted, "deploy-${{ inputs.environment }}"]   # this environment's own runner (M5 5.1-5.3)
+    runs-on: "deploy-${{ inputs.environment }}"   # this environment's own runner only (M5 5.1-5.3)
     environment:
       name: ${{ inputs.environment }}       # approval rules (staging) apply here
       deployment: false                     # the deployment record is created below with the BUILD's SHA
@@ -60,7 +60,7 @@ jobs:
       deployments: write
     defaults:
       run:
-        shell: powershell
+        shell: pwsh                         # PowerShell 7 (installed by server\install-prereqs.ps1)
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}

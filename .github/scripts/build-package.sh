@@ -9,7 +9,8 @@
 #     manifest.json        name, build, SHA, entry point, toolchain
 #     install.ps1          offline installer (local files only)
 #     SHA256SUMS           checksum of every file
-# Env: NUMBER (0 = dry run), APP_NAME, API_DIR, API_PROJECT, WEB_DIST_DIR, MIGRATIONS_SQL, GITLEAKS, OUT_DIR, GITHUB_SHA
+# Env: NUMBER (0 = dry run), APP_NAME, API_DIR, API_PROJECT, WEB_DIST_DIR, MIGRATIONS_SQL, GITLEAKS, OUT_DIR, GITHUB_SHA,
+#      ENV_SETTINGS (optional, comma list of per-environment plain settings)
 set -euo pipefail
 : "${NUMBER:?}" "${APP_NAME:?}" "${API_DIR:?}" "${API_PROJECT:?}" "${WEB_DIST_DIR:?}" "${MIGRATIONS_SQL:?}" "${GITLEAKS:?}" "${OUT_DIR:?}"
 sha="$GITHUB_SHA"; label="build-$NUMBER"; [[ "$NUMBER" == "0" ]] && label="dryrun"
@@ -65,6 +66,20 @@ src="$stage/app/appsettings.Production.json"; [[ -f "$src" ]] || src="$stage/app
 if [[ -f "$src" ]]; then
   # The template never carries build information: that belongs to each release, not to server config.
   jq 'del(.Build)' "$src" > "$stage/config/appsettings.Production.template.json"
+fi
+# Plain settings that differ per environment (ENV_SETTINGS, e.g. "App:PublicUrl,Cors:Origins") become
+# ${APP__PUBLICURL}-style variables in the template; each server fills them from its own
+# <env>\config\settings.json at deploy time. Keys missing from appsettings are added.
+if [[ -n "${ENV_SETTINGS:-}" ]]; then
+  [[ -f "$stage/config/appsettings.Production.template.json" ]] || echo '{}' > "$stage/config/appsettings.Production.template.json"
+  IFS=',' read -ra keys <<< "$ENV_SETTINGS"
+  for k in "${keys[@]}"; do
+    k="${k//[[:space:]]/}"; [[ -n "$k" ]] || continue
+    var="$(tr '[:lower:]' '[:upper:]' <<< "${k//:/__}")"
+    jq --arg k "$k" --arg v "\${$var}" 'setpath($k | split(":"); $v)' "$stage/config/appsettings.Production.template.json" > "$work/t.json"
+    mv "$work/t.json" "$stage/config/appsettings.Production.template.json"
+    echo "Per-environment setting: $k -> \${$var}"
+  done
 fi
 # Build identity inside the app (the health page reads Build:Sha when the app supports it).
 if [[ -f "$stage/app/appsettings.json" ]] && jq -e 'has("Build")' "$stage/app/appsettings.json" >/dev/null; then
