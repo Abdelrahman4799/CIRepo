@@ -83,6 +83,16 @@ jobs:
           "id=$($d.id)" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
           Write-Host "Deployment $($d.id): $env:MODE build-$env:BUILD ($env:SHA) -> $env:ENV_NAME"
 
+      - name: Environment secret check (task 5.5)
+        # GitHub gives a job only its own environment's secrets. The step gets only the random test secret
+        # CI_KIT_PROBE and prints a short fingerprint, so a test can tell qa's value from staging's.
+        env:
+          PROBE: ${{ secrets.CI_KIT_PROBE }}
+        run: |
+          if (-not $env:PROBE) { Write-Host "Environment '$env:ENV_NAME': no CI_KIT_PROBE secret (optional; SETUP.md Step 10)."; exit 0 }
+          $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($env:PROBE))).ToLower()
+          Write-Host "Environment '$env:ENV_NAME': CI_KIT_PROBE fingerprint: $($sha.Substring(0,12))"
+
       - name: Get the deploy script (from this workflow's commit)
         run: |
           $ErrorActionPreference = 'Stop'
