@@ -39,6 +39,7 @@ jobs:
   qa:
     needs: find-build
     uses: ./.github/workflows/deploy-environment.yml
+    secrets: inherit   # task 5.5: lets the deploy job get ITS environment's secrets; a step sees only the ones it names
     with:
       environment: qa
       build: ${{ needs.find-build.outputs.build }}

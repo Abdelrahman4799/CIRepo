@@ -19,6 +19,7 @@ permissions:
 jobs:
   rollback:
     uses: ./.github/workflows/deploy-environment.yml
+    secrets: inherit   # task 5.5: lets the deploy job get ITS environment's secrets; a step sees only the ones it names
     with:
       environment: ${{ inputs.environment }}
       build: ${{ inputs.build }}

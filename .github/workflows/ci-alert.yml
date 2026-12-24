@@ -95,9 +95,18 @@ jobs:
               echo "<details open><summary>Last $LOG_LINES log lines</summary>"
               echo
               echo '```text'
-              gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null \
-                | sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9T:.-]+Z //' | grep -v '^\s*$' | tail -n "$LOG_LINES" \
-                | sed 's/```/` ` `/g' || echo "(log not available)"
+              # The job log is stored a few seconds after the run ends: retry, then fall back to the error annotations.
+              log=""
+              for _ in 1 2 3 4 5 6; do
+                log=$(gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null) && [[ -n "$log" ]] && break
+                log=""; sleep 10
+              done
+              if [[ -n "$log" ]]; then
+                sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9T:.-]+Z //' <<<"$log" | grep -v '^\s*$' | tail -n "$LOG_LINES" | sed 's/```/` ` `/g'
+              else
+                echo "(full log not ready yet; error messages:)"
+                gh api "repos/$REPO/check-runs/$jid/annotations" --jq '.[] | "\(.annotation_level): \(.message)"' 2>/dev/null || echo "(none)"
+              fi
               echo '```'
               echo "</details>"
               echo

@@ -29,6 +29,7 @@ jobs:
       sha: ${{ steps.r.outputs.sha }}
     steps:
       - id: r
+        name: Check the build number, tag and package
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
