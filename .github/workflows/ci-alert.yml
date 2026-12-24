@@ -98,8 +98,11 @@ jobs:
               # The job log is stored a few seconds after the run ends: retry, then fall back to the error annotations.
               log=""
               for _ in 1 2 3 4 5 6; do
-                log=$(gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null) && [[ -n "$log" ]] && break
-                log=""; sleep 10
+                # The logs URL redirects to blob storage: curl -L follows it and drops the token on the way.
+                code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sSL -o "$RUNNER_TEMP/job.log" -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" \
+                         -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/actions/jobs/$jid/logs" || echo 000)
+                if [[ "$code" == 200 && -s "$RUNNER_TEMP/job.log" ]]; then log=$(cat "$RUNNER_TEMP/job.log"); break; fi
+                echo "::warning::job $jid log not available yet (HTTP $code), retrying" >&2; sleep 10
               done
               if [[ -n "$log" ]]; then
                 sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9T:.-]+Z //' <<<"$log" | grep -v '^\s*$' | tail -n "$LOG_LINES" | sed 's/```/` ` `/g'
