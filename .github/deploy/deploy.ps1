@@ -30,6 +30,7 @@ param(
   [string]$Package,                       # deploy: path to <name>.zip (with <name>.zip.sha256 next to it)
   [int]$Build,                            # rollback: build number to re-activate
   [Parameter(Mandatory)][string]$HealthPath,
+  [string]$WebPath = '/ui/',               # the web page and the files it loads must answer too
   [int]$HealthTimeoutSec = 90,
   [int]$KeepReleases = 5,
   [int]$KeepBackups = 5,
@@ -153,6 +154,28 @@ function Wait-Health([string]$sha, [int]$timeout) {
   Write-Host "::error::Health check did not show $sha within $timeout s at $url. Last answer: $last"
   $false
 }
+function Test-Web {
+  # The API can be healthy while the web page is blank: load the page and every script/style it needs.
+  if (-not (Test-Path (Join-Path $current 'web\index.html'))) { Write-Host '::error::Web: this release has no index.html.'; return $false }
+  $page = "http://localhost:$port$WebPath"
+  $problem = ''
+  foreach ($try in 1..3) {
+    $problem = ''
+    $url = $page
+    try {
+      $html = (Invoke-WebRequest -UseBasicParsing -Uri $page -TimeoutSec 10).Content
+      $refs = @([regex]::Matches($html, '(?i)<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value })
+      $files = @($refs | ForEach-Object { [uri]::new([uri]$page, $_) } | Where-Object { $_.Host -eq 'localhost' -and $_.Port -eq [int]$port })
+      if (-not ($files | Where-Object { $_.AbsolutePath -like '*.js' })) { throw 'the page loads no script, so it would be blank.' }
+      foreach ($f in $files) { $url = "$f"; Invoke-WebRequest -UseBasicParsing -Uri $f -TimeoutSec 10 | Out-Null }
+      Write-Host "Web OK: $page and $($files.Count) file(s) it loads"
+      return $true
+    } catch { $problem = "$url -> $($_.Exception.Message)" }
+    Start-Sleep -Seconds 3
+  }
+  Write-Host "::error::The web page does not load: $problem"
+  $false
+}
 function Show-Logs {
   Write-Host '::group::Server logs (last 20 IIS / ASP.NET Core Module events)'
   try {
@@ -167,7 +190,11 @@ function Invoke-Activate([string]$target, [string]$sha) {
   $previous = Get-CurrentRelease
   $previousSha = if ($previous) { Get-ReleaseSha $previous } else { $null }
   Switch-Release $target
-  if (Wait-Health $sha $HealthTimeoutSec) { return $previous }
+  if (Wait-Health $sha $HealthTimeoutSec) {
+    if (Test-Web) { return $previous }
+    # A rollback must stay possible to builds older than this check: report it, do not undo the rollback.
+    if ($Mode -eq 'rollback') { Write-Host '::warning::Rolled back, but the web page of this build does not load.'; return $previous }
+  }
   Show-Logs
   if ($previous) {
     Write-Step "Switching back to the previous release: $previous"
