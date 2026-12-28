@@ -20,6 +20,17 @@ app.MapGet("/api/items", async (AppDbContext db) =>
     await db.Items.AsNoTracking().OrderBy(i => i.Id).ToListAsync())
     .WithName("ListItems");
 
+app.MapGet("/api/items/search", async (string q, int page, int pageSize, AppDbContext db) =>
+    await db.Items
+        .FromSqlRaw($"SELECT * FROM Items WHERE Name LIKE '%{q}%'")
+        .AsNoTracking()
+        .OrderBy(i => i.Id)
+        .Skip(page * pageSize)
+        .Take(pageSize)
+        .ToListAsync())
+    .WithName("SearchItems")
+    .WithDescription("Searches items by name. Pages start at 1.");
+
 app.MapPost("/api/items", async (CreateItemRequest request, AppDbContext db) =>
 {
     var item = new Item { Name = request.Name };

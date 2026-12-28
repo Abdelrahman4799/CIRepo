@@ -1,0 +1,19 @@
+name: Release note
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: Text to add to the run summary
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  note:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Write the note
+        run: echo "${{ inputs.note }}" >> "$GITHUB_STEP_SUMMARY"
