@@ -156,7 +156,7 @@ function Wait-Health([string]$sha, [int]$timeout) {
 }
 function Test-Web {
   # The API can be healthy while the web page is blank: load the page and every script/style it needs.
-  if (-not (Test-Path (Join-Path $current 'web\index.html'))) { Write-Host 'Web: no index.html in this release, not checked.'; return $true }
+  if (-not (Test-Path (Join-Path $current 'web\index.html'))) { Write-Host '::error::Web: this release has no index.html.'; return $false }
   $page = "http://localhost:$port$WebPath"
   $problem = ''
   foreach ($try in 1..3) {
