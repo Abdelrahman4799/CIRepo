@@ -111,13 +111,25 @@ jobs:
           $zip = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
           $sum = $rel.assets | Where-Object { $_.name -eq "$($zip.name).sha256" } | Select-Object -First 1
           if (-not $zip -or -not $sum) { throw "Release build-$env:BUILD is missing its package or checksum." }
-          foreach ($a in $zip, $sum) {
-            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Uri $a.url -OutFile (Join-Path $dir $a.name) `
-              -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          # -MaximumRetryCount only repeats a request that got an error answer, not one that was cut while
+          # downloading. So the whole download and its checksum are repeated here.
+          $tries = 4
+          foreach ($try in 1..$tries) {
+            try {
+              foreach ($a in $sum, $zip) {
+                Invoke-WebRequest -UseBasicParsing -Uri $a.url -OutFile (Join-Path $dir $a.name) -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60 `
+                  -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+              }
+              $want = ((Get-Content (Join-Path $dir $sum.name) -Raw).Trim() -split '\s+')[0].ToLower()
+              $have = (Get-FileHash (Join-Path $dir $zip.name) -Algorithm SHA256).Hash.ToLower()
+              if ($want -ne $have) { throw 'Package checksum mismatch.' }
+              break
+            } catch {
+              if ($try -eq $tries) { Write-Host "::error::Package download failed $tries times: $($_.Exception.Message)"; exit 1 }
+              Write-Host "::warning::Package download, try $try of ${tries}: $($_.Exception.Message) Trying again."
+              Start-Sleep -Seconds (10 * $try)
+            }
           }
-          $want = ((Get-Content (Join-Path $dir $sum.name) -Raw).Trim() -split '\s+')[0].ToLower()
-          $have = (Get-FileHash (Join-Path $dir $zip.name) -Algorithm SHA256).Hash.ToLower()
-          if ($want -ne $have) { throw 'Package checksum mismatch.' }
           "PACKAGE=$(Join-Path $dir $zip.name)" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
           Write-Host "Package OK: $($zip.name)"
 
