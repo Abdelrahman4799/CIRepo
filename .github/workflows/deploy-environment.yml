@@ -75,12 +75,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          # Repeats the whole call: -MaximumRetryCount does not help when the connection is cut.
+          function Send-GitHub([string]$uri, [string]$json) {
+            foreach ($try in 1..5) {
+              try { return Invoke-RestMethod -Method Post -Uri $uri -Headers $h -Body $json -ContentType 'application/json' -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 30 }
+              catch {
+                if ($try -eq 5) { throw }
+                Write-Host "::warning::GitHub report, try $try of 5: $($_.Exception.Message) Trying again."
+                Start-Sleep -Seconds (5 * $try)
+              }
+            }
+          }
           $body = @{ ref = $env:SHA; environment = $env:ENV_NAME; auto_merge = $false; required_contexts = @();
                      description = "$env:MODE build-$env:BUILD"; payload = @{ build = [int]$env:BUILD; mode = $env:MODE } } | ConvertTo-Json -Depth 4
-          $d = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments" -Headers $h -Body $body -ContentType 'application/json'
+          $d = Send-GitHub "https://api.github.com/repos/$env:REPO/deployments" $body
           $log = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID"
-          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/$($d.id)/statuses" -Headers $h -ContentType 'application/json' `
-            -Body (@{ state = 'in_progress'; log_url = $log } | ConvertTo-Json) | Out-Null
+          Send-GitHub "https://api.github.com/repos/$env:REPO/deployments/$($d.id)/statuses" (@{ state = 'in_progress'; log_url = $log } | ConvertTo-Json) | Out-Null
           "id=$($d.id)" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
           Write-Host "Deployment $($d.id): $env:MODE build-$env:BUILD ($env:SHA) -> $env:ENV_NAME"
 
@@ -150,7 +160,18 @@ jobs:
           $state = if ('${{ job.status }}' -ne 'success') { 'failure' } elseif ('${{ steps.run.outputs.skipped }}' -eq 'true') { 'inactive' } else { 'success' }
           $port = $env:CI_KIT_PORT
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          # Repeats the whole call: -MaximumRetryCount does not help when the connection is cut.
+          function Send-GitHub([string]$uri, [string]$json) {
+            foreach ($try in 1..5) {
+              try { return Invoke-RestMethod -Method Post -Uri $uri -Headers $h -Body $json -ContentType 'application/json' -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 30 }
+              catch {
+                if ($try -eq 5) { throw }
+                Write-Host "::warning::GitHub report, try $try of 5: $($_.Exception.Message) Trying again."
+                Start-Sleep -Seconds (5 * $try)
+              }
+            }
+          }
           $body = @{ state = $state; environment_url = "http://localhost:$port"; log_url = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID";
                      description = "$env:MODE build-$env:BUILD $state" } | ConvertTo-Json
-          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/${{ steps.dep.outputs.id }}/statuses" -Headers $h -Body $body -ContentType 'application/json' | Out-Null
+          Send-GitHub "https://api.github.com/repos/$env:REPO/deployments/${{ steps.dep.outputs.id }}/statuses" $body | Out-Null
           Write-Host "Deployment ${{ steps.dep.outputs.id }}: $state"
