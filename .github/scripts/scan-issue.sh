@@ -9,11 +9,13 @@ title="Weekly security scan: action needed"; label=security-scan
 [[ -s "$dir/dependency-check-report.json" ]] || { echo "::error::No scan report found."; exit 1; }
 # Normally there is one open issue at most. The list can lag a few seconds behind, so the real state of each issue is
 # checked: findings must never go into an issue that was just closed.
+# If GitHub does not answer, stop here (set -e) instead of opening a second issue.
+list=$(gh issue list -R "$REPO" --label "$label" --state open --limit 100 --json number,title)
 open=()
-while read -r n; do
-  [[ $(gh api "repos/$REPO/issues/$n" --jq .state) != open ]] || open+=("$n")
-done < <(gh issue list -R "$REPO" --label "$label" --state open --limit 100 --json number,title \
-           | jq -r --arg t "$title" '.[] | select(.title == $t) | .number')
+for n in $(jq -r --arg t "$title" '.[] | select(.title == $t) | .number' <<<"$list"); do
+  state=$(gh api "repos/$REPO/issues/$n" --jq .state)
+  [[ $state != open ]] || open+=("$n")
+done
 body=$(mktemp)
 cat "$dir"/dotnet.md "$dir"/owasp.md > "$body" 2>/dev/null || true
 
