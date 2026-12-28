@@ -1,0 +1,30 @@
+{
+  "effort": "base",
+  "autoReview": ["open"],
+  "autoApprove": { "enabled": false },
+  "statusCheck": true,
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "ignorePatterns": "pnpm-lock.yaml\n**/packages.lock.json\n**/Migrations/*.Designer.cs\n**/Migrations/*ModelSnapshot.cs\n**/dist/**\n**/bin/**\n**/obj/**",
+  "instructions": "Nx monorepo: .NET API in apps/api (EF Core, SQL Server) and a Vite TypeScript web app in apps/web. Report real bugs, security problems and unsafe CI/CD changes. Do not comment on formatting or test coverage percentage; other checks handle formatting, and coverage is not a merge condition.",
+  "rules": [
+    {
+      "id": "expand-only-migrations",
+      "rule": "Database migrations must stay compatible with the previous release, because rollback does not undo them. Flag drops, renames, and new required columns without a default in Up(). Never suggest editing a migration that is already on main; suggest a new one.",
+      "scope": ["**/Migrations/**"],
+      "severity": "high"
+    },
+    {
+      "id": "workflow-safety",
+      "rule": "In GitHub Actions and deploy scripts, flag secrets that could be printed or passed to untrusted code, untrusted input used directly in a script, permissions wider than needed, and any way for a pull request job to run on a deploy runner.",
+      "scope": [".github/**"],
+      "severity": "high"
+    },
+    {
+      "id": "no-environment-values-in-build",
+      "rule": "The same build is promoted from qa to staging. Flag environment-specific URLs, connection strings or secrets written into the code or fixed at build time.",
+      "scope": ["apps/**"],
+      "severity": "high"
+    }
+  ]
+}

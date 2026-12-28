@@ -4,6 +4,9 @@
 # CI pipelines
 /.github/                         @MuhammadEmad96
 
+# AI review settings (Greptile)
+/.greptile/                       @MuhammadEmad96
+
 # Workspace, build, lint and compiler configs
 /nx.json                          @MuhammadEmad96
 **/project.json                   @MuhammadEmad96
