@@ -141,22 +141,8 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: ${{ env.API_DIR }}/global.json
-      - name: npm/pnpm packages, including dev dependencies (Task 3.3)
-        run: pnpm audit --audit-level high
-      - name: NuGet packages, including transitive ones (Task 3.3)
-        working-directory: ${{ env.API_DIR }}   # global.json here pins the SDK
-        run: |
-          if [[ -n "$(git ls-files "*packages.lock.json")" ]]; then export RestoreLockedMode=true; fi
-          dotnet restore "$GITHUB_WORKSPACE/$API_SOLUTION"
-          dotnet list "$GITHUB_WORKSPACE/$API_SOLUTION" package --vulnerable --include-transitive --format json > "$RUNNER_TEMP/nuget-vuln.json"
-          jq -r '.projects[]?.frameworks[]? | (.topLevelPackages // []) + (.transitivePackages // []) | .[]
-                 | select(.vulnerabilities) | .id as $id | .resolvedVersion as $v | .vulnerabilities[]
-                 | "\(.severity)\t\($id) \($v)\t\(.advisoryurl)"' "$RUNNER_TEMP/nuget-vuln.json" | sort -u | tee "$RUNNER_TEMP/nuget-vuln.txt"
-          if grep -qE '^(High|Critical)' "$RUNNER_TEMP/nuget-vuln.txt"; then
-            echo "::error::NuGet packages with High/Critical vulnerabilities (see list above)."
-            exit 1
-          fi
-          echo "No High/Critical NuGet vulnerabilities."
+      - name: npm and NuGet packages, including dev and transitive ones (Task 3.3)
+        run: bash .github/scripts/check-dependencies.sh --all .
 
   migrations:
     name: SQL migrations on real SQL Server

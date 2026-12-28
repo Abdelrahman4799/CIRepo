@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# PR gate (Req 3): fail when a PR ADDS a dependency with a High/Critical vulnerability.
+# Fails on dependencies with known vulnerabilities. Low ones do not count.
+#   PR gate (Req 3):        check-dependencies.sh <main folder> <PR folder>    what the PR adds: Medium, High, Critical
+#   Release build (Req 4):  check-dependencies.sh --all <folder>               everything: High, Critical (Medium: warning)
+# Releases do not stop for Medium: a new one in a package that we already use would block every release until it has a fix.
+# Env: API_DIR, API_SOLUTION (paths relative to the repo root)
+#
 # Free replacement for GitHub's dependency review, which needs GitHub Code Security on private repos.
 #
-# Usage: check-dependencies.sh <main folder> <PR folder>
-# Env:   API_DIR, API_SOLUTION (paths relative to the repo root)
-#
-# Both versions are scanned now, with the same tools as the release build: `pnpm audit` for npm and
-# `dotnet list package --vulnerable` for NuGet, transitive and dev packages included. What is already on main
-# is listed but does not block: the full scan of the release build covers it.
-# A PR version that cannot be scanned fails the check. A main version that cannot be scanned counts as
+# Tools: `pnpm audit` for npm and `dotnet list package --vulnerable` for NuGet, transitive and dev packages
+# included. For a PR, both versions are scanned now. What is already on main is listed but does not block: the
+# full scan of the release build covers it.
+# A version that cannot be scanned fails the check. Only a main version that cannot be scanned counts as
 # "nothing known", so everything found in the PR is treated as new.
 set -euo pipefail
-base=${1:?usage: check-dependencies.sh <main folder> <PR folder>}; head=${2:?missing PR folder}
+usage='usage: check-dependencies.sh <main folder> <PR folder> | --all <folder>'
+base=${1:?$usage}; head=${2:?$usage}; all=false; of=' of this PR'
+if [[ $base == --all ]]; then all=true; of=''; fi
 : "${API_DIR:?}" "${API_SOLUTION:?}"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
@@ -52,31 +56,42 @@ scan_nuget() {
          | ["nuget", (.severity | ascii_downcase), $p.id, $p.resolvedVersion, .advisoryurl] | @tsv' "$json"
 }
 
-base=$(cd "$base" && pwd); head=$(cd "$head" && pwd)
+head=$(cd "$head" && pwd); $all || base=$(cd "$base" && pwd)
 : > "$tmp/base"; : > "$tmp/head"
 for kind in npm nuget; do
   if ! "scan_$kind" "$head" > "$tmp/one"; then
-    echo "::error::The $kind packages of this PR could not be scanned (see above). Fix the error, or re-run the job if the service was down."
+    echo "::error::The $kind packages$of could not be scanned (see above). Fix the error, or re-run the job if the service was down."
     exit 1
   fi
   cat "$tmp/one" >> "$tmp/head"
+  if $all; then continue; fi
   if "scan_$kind" "$base" > "$tmp/one"; then cat "$tmp/one" >> "$tmp/base"
   else echo "::warning::The $kind packages of main could not be scanned: everything found in the PR counts as new."; fi
 done
 
-serious() { { grep -P '^\w+\t(high|critical)\t' "$1" || true; } | sort -u; }
+# npm and NuGet call Medium "moderate".
+serious() { sed -E 's/^(\w+\t)moderate\t/\1medium\t/' "$1" | { grep -P '^\w+\t(medium|high|critical)\t' || true; } | sort -u; }
 serious "$tmp/base" > "$tmp/base.s"; serious "$tmp/head" > "$tmp/head.s"
 comm -13 "$tmp/base.s" "$tmp/head.s" > "$tmp/new"; comm -12 "$tmp/base.s" "$tmp/head.s" > "$tmp/old"
 
 if [[ -s "$tmp/old" ]]; then
-  echo "Already on main, not added by this PR (not blocking here; the release build checks them):"
+  echo "Already on main, not added by this PR (not blocking here; the release build stops for High/Critical):"
   sed 's/^/  /' "$tmp/old"
+fi
+new='New '; levels='Medium/High/Critical'
+if $all; then
+  new=''; levels='High/Critical'
+  while IFS=$'\t' read -r kind severity name version url; do
+    [[ $severity != medium ]] || echo "::warning::MEDIUM vulnerability, not blocking the release: $name $version ($kind) $url"
+  done < "$tmp/new"
+  sed -i -E '/^\w+\tmedium\t/d' "$tmp/new"
 fi
 if [[ -s "$tmp/new" ]]; then
   while IFS=$'\t' read -r kind severity name version url; do
-    echo "::error::New ${severity^^} vulnerability: $name $version ($kind) $url"
+    echo "::error::$new${severity^^} vulnerability: $name $version ($kind) $url"
   done < "$tmp/new"
-  echo "This PR adds $(wc -l < "$tmp/new") High/Critical vulnerability(ies). Use a fixed version or another package."
+  echo "Found $(wc -l < "$tmp/new") ${new,,}$levels vulnerability(ies). Use a fixed version or another package."
   exit 1
 fi
-echo "OK: this PR adds no dependency with a High/Critical vulnerability."
+if $all; then echo "OK: no dependency has a $levels vulnerability."
+else echo "OK: this PR adds no dependency with a $levels vulnerability."; fi
