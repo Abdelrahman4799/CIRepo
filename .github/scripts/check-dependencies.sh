@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Fails on dependencies with a Medium, High or Critical vulnerability. Low ones do not count.
-#   PR gate (Req 3):        check-dependencies.sh <main folder> <PR folder>    only what the PR adds
-#   Release build (Req 4):  check-dependencies.sh --all <folder>               everything
+# Fails on dependencies with known vulnerabilities. Low ones do not count.
+#   PR gate (Req 3):        check-dependencies.sh <main folder> <PR folder>    what the PR adds: Medium, High, Critical
+#   Release build (Req 4):  check-dependencies.sh --all <folder>               everything: High, Critical (Medium: warning)
+# Releases do not stop for Medium: a new one in a package that we already use would block every release until it has a fix.
 # Env: API_DIR, API_SOLUTION (paths relative to the repo root)
 #
 # Free replacement for GitHub's dependency review, which needs GitHub Code Security on private repos.
@@ -74,16 +75,23 @@ serious "$tmp/base" > "$tmp/base.s"; serious "$tmp/head" > "$tmp/head.s"
 comm -13 "$tmp/base.s" "$tmp/head.s" > "$tmp/new"; comm -12 "$tmp/base.s" "$tmp/head.s" > "$tmp/old"
 
 if [[ -s "$tmp/old" ]]; then
-  echo "Already on main, not added by this PR (not blocking here; the release build checks them):"
+  echo "Already on main, not added by this PR (not blocking here; the release build stops for High/Critical):"
   sed 's/^/  /' "$tmp/old"
 fi
-new='New '; if $all; then new=''; fi
+new='New '; levels='Medium/High/Critical'
+if $all; then
+  new=''; levels='High/Critical'
+  while IFS=$'\t' read -r kind severity name version url; do
+    [[ $severity != medium ]] || echo "::warning::MEDIUM vulnerability, not blocking the release: $name $version ($kind) $url"
+  done < "$tmp/new"
+  sed -i -E '/^\w+\tmedium\t/d' "$tmp/new"
+fi
 if [[ -s "$tmp/new" ]]; then
   while IFS=$'\t' read -r kind severity name version url; do
     echo "::error::$new${severity^^} vulnerability: $name $version ($kind) $url"
   done < "$tmp/new"
-  echo "Found $(wc -l < "$tmp/new") ${new,,}Medium/High/Critical vulnerability(ies). Use a fixed version or another package."
+  echo "Found $(wc -l < "$tmp/new") ${new,,}$levels vulnerability(ies). Use a fixed version or another package."
   exit 1
 fi
-if $all; then echo "OK: no dependency has a Medium/High/Critical vulnerability."
-else echo "OK: this PR adds no dependency with a Medium/High/Critical vulnerability."; fi
+if $all; then echo "OK: no dependency has a $levels vulnerability."
+else echo "OK: this PR adds no dependency with a $levels vulnerability."; fi
