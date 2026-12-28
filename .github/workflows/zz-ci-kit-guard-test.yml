@@ -1,0 +1,11 @@
+# TEST ONLY: a PR job asking for the deploy runner must be refused. Never merged.
+name: CI-Kit runner guard test
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  try-deploy-runner:
+    runs-on: deploy-qa
+    timeout-minutes: 5
+    steps:
+      - run: echo "THIS MUST NEVER RUN ON THE DEPLOY SERVER"
