@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Weekly second opinion on our dependencies with OWASP Dependency-Check: the published .NET backend and all npm packages.
-# Findings are only reported, because OWASP matches packages by name and gives false alarms. The run fails only when the
+# Findings are only reported (and written to <output folder>/owasp.md for the issue), because OWASP matches packages by name and gives false alarms. The run fails only when the
 # scan itself could not be done, so "nothing found" always means that everything was really checked.
 # Usage: owasp-scan.sh <output folder>      Env: API_DIR, API_PROJECT, OWASP_VERSION, OWASP_SHA256
 set -euo pipefail
 out="$1"; : "${API_DIR:?}" "${API_PROJECT:?}" "${OWASP_VERSION:?}" "${OWASP_SHA256:?}"
-work="$RUNNER_TEMP/owasp"; mkdir -p "$work" "$out"
+work="$RUNNER_TEMP/owasp"; mkdir -p "$work" "$out"; rm -f "$out/owasp.md"
 fail() { echo "::error::$1"; exit 1; }
 
 echo "--- Tool $OWASP_VERSION"
@@ -42,18 +42,17 @@ dlls=$(jq '[.dependencies[] | select((.fileName | endswith(".dll")) and (.packag
 list=$(jq -r '[.dependencies[] | select(.vulnerabilities) | .fileName as $f | .vulnerabilities[]
          | {s: (.severity | ascii_upcase), f: $f, n: .name}] | unique
          | sort_by({"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "MODERATE": 2, "LOW": 3}[.s] // 4)[] | "| \(.s) | \(.f) | \(.n) |"' "$report")
-{
-  echo "### Weekly OWASP scan"
-  echo
-  if [[ -z "$list" ]]; then
-    echo "Nothing found."
-  else
+if [[ -z "$list" ]]; then
+  printf '### Weekly OWASP scan\n\nNothing found.\n' | tee -a "$GITHUB_STEP_SUMMARY"
+else
+  {
+    echo "### Weekly OWASP scan"
+    echo
     echo "$(wc -l <<<"$list") finding(s). Check each one: OWASP can match the wrong package. Hide false alarms in \`.github/owasp-suppressions.xml\`."
     echo
     echo "| Severity | Package | Vulnerability |"
     echo "|---|---|---|"
     head -200 <<<"$list"
-  fi
-  echo
-  echo "Full report: download \`owasp-report\` below and open the HTML file."
-} | tee -a "$GITHUB_STEP_SUMMARY"
+    echo
+  } | tee "$out/owasp.md" | tee -a "$GITHUB_STEP_SUMMARY"
+fi
