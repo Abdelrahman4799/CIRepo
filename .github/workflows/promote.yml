@@ -1,0 +1,47 @@
+# CI-Kit M4 - promote a build that already passed qa to staging (task 4.3).
+# Manual only; refused unless the same build has a successful qa deploy; then waits for the staging
+# environment's required reviewers (Engineering). Deploys the existing package, never rebuilds (4.4).
+name: Promote to staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      build: { description: 'Build number N to promote (must have passed qa)', required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  qa-passed:
+    name: Check build ${{ inputs.build }} passed qa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          [[ "$BUILD" =~ ^[0-9]+$ ]] || { echo "::error::Build must be a number."; exit 1; }
+          sha=$(gh api "repos/$REPO/commits/build-$BUILD" --jq .sha 2>/dev/null) || { echo "::error::Build $BUILD does not exist."; exit 1; }
+          passed=false
+          for id in $(gh api "repos/$REPO/deployments?environment=qa&sha=$sha&per_page=100" --jq '.[].id'); do
+            if gh api "repos/$REPO/deployments/$id/statuses?per_page=100" --jq 'any(.[]; .state == "success")' | grep -q true; then passed=true; break; fi
+          done
+          [[ "$passed" == true ]] || { echo "::error::Build $BUILD ($sha) has no successful qa deploy. Deploy it to qa first."; exit 1; }
+          echo "Build $BUILD ($sha) passed qa."
+
+  staging:
+    needs: qa-passed
+    uses: ./.github/workflows/deploy-environment.yml
+    secrets: inherit   # task 5.5: lets the deploy job get ITS environment's secrets; a step sees only the ones it names
+    with:
+      environment: staging
+      build: ${{ inputs.build }}
+      require_backup: true           # task 4.6: backup is mandatory on staging
+    permissions:
+      contents: read
+      deployments: write

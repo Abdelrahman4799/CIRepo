@@ -1,0 +1,127 @@
+# CI-Kit M5 (tasks 5.6, 5.7) - alert the Engineering team when a main build or a deploy fails.
+# Opens one GitHub issue per failing workflow (label ci-failure), or comments on the open one,
+# with the failed job/step, the last log lines and links. Closes it when that workflow next succeeds.
+# workflow_run only fires for this file as it is on the default branch.
+name: CI failure alert
+
+on:
+  workflow_run:
+    workflows: [Release Package, Deploy to qa, Promote to staging, Roll back]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:                       # one alert update per workflow at a time (no duplicate issues)
+  group: ci-alert-${{ github.event.workflow_run.name }}
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    name: Alert or clear for ${{ github.event.workflow_run.name }}
+    # Only runs of the default branch (plus ALERT_EXTRA_BRANCHES, used by the kit's own test).
+    if: >-
+      github.event.workflow_run.head_branch == github.event.repository.default_branch ||
+      contains(format(' {0} ', vars.ALERT_EXTRA_BRANCHES), format(' {0} ', github.event.workflow_run.head_branch))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read                # read the failed run's jobs and logs
+      issues: write                # open, comment on and close the alert issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RUN_NAME: ${{ github.event.workflow_run.name }}
+      RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      ACTOR: ${{ github.event.workflow_run.triggering_actor.login }}
+      MENTION: ${{ vars.ALERT_MENTION }}
+      LOG_LINES: ${{ vars.ALERT_LOG_LINES || 50 }}
+    steps:
+      - name: Open, update or close the alert issue
+        run: |
+          set -euo pipefail
+          title="CI failure: $RUN_NAME on $BRANCH"
+          open=$(gh issue list -R "$REPO" --label ci-failure --state open --limit 100 --json number,title \
+                   | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs')
+
+          case "$CONCLUSION" in
+            success)
+              # A run whose jobs were all skipped (e.g. qa deploy after a failed release) proves nothing.
+              ran=$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$jobs")
+              if [[ -n "$open" && "$ran" -gt 0 ]]; then
+                gh issue close "$open" -R "$REPO" --reason completed \
+                  --comment "Resolved: [$RUN_NAME #$RUN_NUMBER]($RUN_URL) passed on \`${HEAD_SHA:0:7}\`."
+                echo "Closed #$open"
+              else
+                echo "Nothing to clear (open issue: ${open:-none}, successful jobs: $ran)."
+              fi
+              exit 0 ;;
+            failure|timed_out|startup_failure) ;;
+            *) echo "Conclusion '$CONCLUSION': no alert (cancelled runs are replaced by a newer one)."; exit 0 ;;
+          esac
+
+          # What failed: every failed job, its first failed step, and the end of its log.
+          body=$(mktemp)
+          {
+            [[ -n "$MENTION" ]] && echo "$MENTION"
+            echo "### ❌ $RUN_NAME failed on \`$BRANCH\`"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Run | [$RUN_NAME #$RUN_NUMBER]($RUN_URL) |"
+            echo "| Result | \`$CONCLUSION\` |"
+            echo "| Commit | [\`${HEAD_SHA:0:7}\`](https://github.com/$REPO/commit/$HEAD_SHA) |"
+            echo "| Trigger | \`$EVENT\` by @$ACTOR |"
+            echo
+          } > "$body"
+          failed=$(jq -c '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")]' <<<"$jobs")
+          if [[ $(jq length <<<"$failed") -eq 0 ]]; then
+            echo "No job reported a failure (the run could not start, or a reusable workflow was refused). Open the run for details." >> "$body"
+          fi
+          jq -c '.[]' <<<"$failed" | while read -r j; do
+            jid=$(jq -r .id <<<"$j"); jname=$(jq -r .name <<<"$j"); jurl=$(jq -r .html_url <<<"$j")
+            step=$(jq -r '[.steps[]? | select(.conclusion == "failure")][0].name // "unknown step"' <<<"$j")
+            {
+              echo "**Job:** [$jname]($jurl)  "
+              echo "**Failed step:** $step"
+              echo
+              echo "<details open><summary>Last $LOG_LINES log lines</summary>"
+              echo
+              echo '```text'
+              # The job log is stored a few seconds after the run ends: retry, then fall back to the error annotations.
+              log=""
+              for _ in 1 2 3 4 5 6; do
+                # The logs URL redirects to blob storage: curl -L follows it and drops the token on the way.
+                code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sSL -o "$RUNNER_TEMP/job.log" -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" \
+                         -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/actions/jobs/$jid/logs" || echo 000)
+                if [[ "$code" == 200 && -s "$RUNNER_TEMP/job.log" ]]; then log=$(cat "$RUNNER_TEMP/job.log"); break; fi
+                echo "::warning::job $jid log not available yet (HTTP $code), retrying" >&2; sleep 10
+              done
+              if [[ -n "$log" ]]; then
+                sed -E 's/\x1b\[[0-9;]*m//g; s/^[0-9T:.-]+Z //' <<<"$log" | grep -v '^\s*$' | tail -n "$LOG_LINES" | sed 's/```/` ` `/g'
+              else
+                echo "(full log not ready yet; error messages:)"
+                gh api "repos/$REPO/check-runs/$jid/annotations" --jq '.[] | "\(.annotation_level): \(.message)"' 2>/dev/null || echo "(none)"
+              fi
+              echo '```'
+              echo "</details>"
+              echo
+            } >> "$body"
+          done
+          echo "_This issue closes by itself when $RUN_NAME next succeeds on \`$BRANCH\`._" >> "$body"
+          # GitHub limits an issue body/comment to 65536 characters.
+          head -c 60000 "$body" > "$body.cut"
+
+          if [[ -n "$open" ]]; then
+            gh issue comment "$open" -R "$REPO" --body-file "$body.cut"
+            echo "Commented on #$open"
+          else
+            gh issue create -R "$REPO" --title "$title" --label ci-failure --body-file "$body.cut"
+          fi

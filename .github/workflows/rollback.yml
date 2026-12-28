@@ -1,59 +1,29 @@
-# CI-Kit — Roll back an environment (milestone M4, Task 4.10).
-# Switches to an earlier build that was verified on that environment and is still on the server.
-# No database restore and no migrations: data saved since the release is kept.
-# Started by an Engineering member; staging still needs the environment approval.
+# CI-Kit M4 - roll an environment back to an earlier verified build (task 4.10).
+# Re-activates a release that is still on the server; does NOT restore the database, so data written
+# after the release is kept. staging still needs its required reviewers.
 name: Roll back
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: Environment to roll back
+        description: Environment
         type: choice
-        options: [qa, staging, sandbox]
+        options: [qa, staging]
         required: true
-      target:
-        description: "Build to go back to (build-N, package name or SHA). Empty = the previous older build."
-        type: string
-        required: false
-        default: ""
+      build: { description: 'Earlier build number N to re-activate', required: true }
 
 permissions:
   contents: read
 
 jobs:
-  check:
-    name: Engineering
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: qa and staging only from main
-        if: inputs.environment != 'sandbox' && github.ref != 'refs/heads/main'
-        run: |
-          echo "::error::Roll back qa or staging from main only (this run: $GITHUB_REF)."
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Started by Engineering
-        env:
-          ACTOR: ${{ github.triggering_actor }}
-          ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
-        run: bash .github/scripts/engineering-actor.sh
-
   rollback:
-    name: Roll back ${{ inputs.environment }}
-    needs: check
+    uses: ./.github/workflows/deploy-environment.yml
+    secrets: inherit   # task 5.5: lets the deploy job get ITS environment's secrets; a step sees only the ones it names
+    with:
+      environment: ${{ inputs.environment }}
+      build: ${{ inputs.build }}
+      mode: rollback
     permissions:
       contents: read
       deployments: write
-      actions: read
-    uses: ./.github/workflows/deploy-env.yml
-    # The environment's secrets (DB connections) reach a reusable workflow only with inherit
-    # (actions/runner#4453); declaring environment: in the called job is not enough.
-    secrets: inherit
-    with:
-      environment: ${{ inputs.environment }}
-      mode: rollback
-      target: ${{ inputs.target }}

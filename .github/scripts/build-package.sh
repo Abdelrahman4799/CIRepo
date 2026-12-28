@@ -9,7 +9,8 @@
 #     manifest.json        name, build, SHA, entry point, toolchain
 #     install.ps1          offline installer (local files only)
 #     SHA256SUMS           checksum of every file
-# Env: NUMBER (0 = dry run), APP_NAME, API_DIR, API_PROJECT, WEB_DIST_DIR, MIGRATIONS_SQL, GITLEAKS, OUT_DIR, GITHUB_SHA
+# Env: NUMBER (0 = dry run), APP_NAME, API_DIR, API_PROJECT, WEB_DIST_DIR, MIGRATIONS_SQL, GITLEAKS, OUT_DIR, GITHUB_SHA,
+#      ENV_SETTINGS (optional, comma list of per-environment plain settings)
 set -euo pipefail
 : "${NUMBER:?}" "${APP_NAME:?}" "${API_DIR:?}" "${API_PROJECT:?}" "${WEB_DIST_DIR:?}" "${MIGRATIONS_SQL:?}" "${GITLEAKS:?}" "${OUT_DIR:?}"
 sha="$GITHUB_SHA"; label="build-$NUMBER"; [[ "$NUMBER" == "0" ]] && label="dryrun"
@@ -44,13 +45,19 @@ if [[ ! -f "$stage/app/$entry" ]]; then
 fi
 [[ -n "$entry" && -f "$stage/app/$entry" ]] || { echo "::error::No app executable found in the publish output."; exit 1; }
 
-# --- Config: no secrets in the package. Development settings are dropped; connection strings and
-# secret-like keys are replaced with a placeholder in the app copy AND in the templates.
+# --- Config: no secrets in the package. Development settings are dropped. Every connection string and
+# every secret-like key becomes a ${NAME} variable, in the app copy AND in the template. Each server fills
+# them from its own environment credentials file at deploy time (CI-Kit M4, .github/deploy/deploy.ps1):
+#   ConnectionStrings:*  -> Server=${DB_SERVER};Database=${DB_NAME};User Id=${DB_APP_USER};Password=${DB_APP_PASSWORD};...
+#   Jwt:Secret           -> ${JWT__SECRET}   (the setting's path in capitals, joined with __)
 rm -f "$stage/app"/appsettings.Development.json
-scrub='walk(if type == "object" then with_entries(
-          if (.key | test("password|passwd|pwd|secret|token|apikey|api_key|clientsecret|privatekey|connectionstring"; "i")) and (.value | type == "string")
-          then .value = "__SET_ON_SERVER__" else . end) else . end)
-        | if has("ConnectionStrings") then .ConnectionStrings |= map_values("__SET_ON_SERVER__") else . end'
+scrub='def var($p): "${" + ($p | map(tostring | ascii_upcase) | join("__")) + "}";
+  reduce (paths(type == "string")) as $p (.;
+    if ($p | length) == 2 and $p[0] == "ConnectionStrings" then
+      setpath($p; "Server=${DB_SERVER};Database=${DB_NAME};User Id=${DB_APP_USER};Password=${DB_APP_PASSWORD};TrustServerCertificate=True")
+    elif ($p[-1] | tostring | test("password|passwd|pwd|secret|token|apikey|api_key|clientsecret|privatekey|connectionstring"; "i")) then
+      setpath($p; var($p))
+    else . end)'
 for f in "$stage/app"/appsettings*.json; do
   [[ -f "$f" ]] || continue
   jq "$scrub" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
@@ -59,6 +66,20 @@ src="$stage/app/appsettings.Production.json"; [[ -f "$src" ]] || src="$stage/app
 if [[ -f "$src" ]]; then
   # The template never carries build information: that belongs to each release, not to server config.
   jq 'del(.Build)' "$src" > "$stage/config/appsettings.Production.template.json"
+fi
+# Plain settings that differ per environment (ENV_SETTINGS, e.g. "App:PublicUrl,Cors:Origins") become
+# ${APP__PUBLICURL}-style variables in the template; each server fills them from its own
+# <env>\config\settings.json at deploy time. Keys missing from appsettings are added.
+if [[ -n "${ENV_SETTINGS:-}" ]]; then
+  [[ -f "$stage/config/appsettings.Production.template.json" ]] || echo '{}' > "$stage/config/appsettings.Production.template.json"
+  IFS=',' read -ra keys <<< "$ENV_SETTINGS"
+  for k in "${keys[@]}"; do
+    k="${k//[[:space:]]/}"; [[ -n "$k" ]] || continue
+    var="$(tr '[:lower:]' '[:upper:]' <<< "${k//:/__}")"
+    jq --arg k "$k" --arg v "\${$var}" 'setpath($k | split(":"); $v)' "$stage/config/appsettings.Production.template.json" > "$work/t.json"
+    mv "$work/t.json" "$stage/config/appsettings.Production.template.json"
+    echo "Per-environment setting: $k -> \${$var}"
+  done
 fi
 # Build identity inside the app (the health page reads Build:Sha when the app supports it).
 if [[ -f "$stage/app/appsettings.json" ]] && jq -e 'has("Build")' "$stage/app/appsettings.json" >/dev/null; then

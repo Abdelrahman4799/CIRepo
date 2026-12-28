@@ -1,8 +1,7 @@
 # CI-Kit — Release Package (milestone M3). Built in the trial repo MohamedEmad-CodeLab/CIRepo.
 # Every green push to main makes exactly one immutable Windows package: <APP_NAME>-build-<N>-<sha7>.zip
 # Manual run (workflow_dispatch) on any branch = dry run: same checks and package, kept 1 day as a
-# workflow artifact, never a release and no build number used (sandbox-deploy.yml can deploy it).
-# M4: after publishing, the build is deployed to qa automatically (deploy-env.yml, self-hosted runner).
+# workflow artifact, never a release and no build number used.
 # >>> Per-repo values live ONLY in the "env:" block below. inventory.sh --apply fills them from kit.env. <<<
 name: Release Package
 
@@ -23,6 +22,10 @@ env:
   WEB_DIST: apps/web/dist
   APP_NAME: cirepo
   HEALTH_PATH: /health
+  DEFAULT_BRANCH: main
+  SONAR_HOST_URL: https://sonarcloud.io
+  DB_CONTEXT: ""
+  ENV_SETTINGS: "App:PublicUrl"                                         # plain settings set per environment, e.g. App:PublicUrl,Cors:Origins (M4)
   NX_PARALLEL: "3"                                         # "1" if .NET targets clash in obj/
   # ---- Fixed values ----
   SONAR_SCANNER_VERSION: "12.2.0"
@@ -31,7 +34,7 @@ env:
   NX_NO_CLOUD: "true"
   NX_DAEMON: "false"
 
-# GitHub-hosted runners for every job except the qa deploy. No continue-on-error, no retries. Every job has a timeout.
+# GitHub-hosted runners only. No continue-on-error, no retries. Every job has a timeout.
 # No concurrency group: every merge must get its own package; the build-number tag is the lock.
 jobs:
   verify:
@@ -105,12 +108,12 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           # Main is the Sonar main branch. Other branches need a paid plan and must not overwrite main's analysis.
-          if [[ "$BRANCH" != "main" ]]; then
-            echo "::notice::Dry run on '$BRANCH': Sonar analysis is skipped (branch analysis needs a paid Sonar plan). On main it always runs."
+          if [[ "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
+            echo "::notice::Dry run on '$BRANCH': Sonar analysis is skipped (branch analysis needs a paid Sonar plan). On $DEFAULT_BRANCH it always runs."
             exit 0
           fi
           "$RUNNER_TEMP/sonar/dotnet-sonarscanner" begin /k:"$SONAR_KEY" /o:"$SONAR_ORG" /d:sonar.token="$SONAR_TOKEN" \
-            /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.host.url="$SONAR_HOST_URL" \
             /d:sonar.projectBaseDir="$GITHUB_WORKSPACE" \
             /d:sonar.exclusions="**/node_modules/**,**/dist/**,**/bin/**,**/obj/**,**/Migrations/**" \
             /d:sonar.qualitygate.wait=false
@@ -186,7 +189,8 @@ jobs:
           [[ -n "$ef" ]] || { echo "::error::No Microsoft.EntityFrameworkCore package version in $API_PROJECT."; exit 1; }
           dotnet tool install dotnet-ef --version "$ef" --tool-path "$RUNNER_TEMP/ef"
           dotnet restore "$proj"
-          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent --project "$proj" --output "$RUNNER_TEMP/migrations.sql"
+          ctx=(); [[ -z "$DB_CONTEXT" ]] || ctx=(--context "$DB_CONTEXT")
+          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent --project "$proj" "${ctx[@]}" --output "$RUNNER_TEMP/migrations.sql"
           echo "Migrations in the script: $(grep -c "INSERT INTO \[__EFMigrationsHistory\]" "$RUNNER_TEMP/migrations.sql")"
       - name: Apply to SQL Server, then apply again (must be safe to re-run) (Task 3.4)
         run: |
@@ -243,7 +247,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == "push" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_EVENT_NAME" == "push" ]]; then
             bash .github/scripts/release-number.sh "$GITHUB_SHA"
           else
             echo "Dry run: no build number is used."
@@ -263,7 +267,9 @@ jobs:
           name: package
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
-          retention-days: 1   # only for this run's install test and publish; the release keeps the package
+          # 1 day: the publish job copies it into the release in this run; a failed run leaves no package
+          # behind (the cleanup job below also deletes it).
+          retention-days: 1
       - name: Free the build number if this job failed
         if: failure() && steps.number.outputs.tag != ''
         env:
@@ -361,38 +367,27 @@ jobs:
           RELEASE_KEEP: ${{ vars.RELEASE_KEEP }}
         run: bash .github/scripts/retention.sh
 
-  # M4 / Task 4.2: every green main build goes to qa with no manual step. skip-if-older: if builds
-  # finish out of order, qa never goes back to an older build than the one it runs.
-  # Switched on by the repo variable QA_DEPLOY_ENABLED=true once the qa runner exists (until then the
-  # job would wait 24 h for a runner and then fail the release run).
-  deploy-qa:
-    name: Deploy to qa
-    needs: [package, publish]
-    if: needs.package.outputs.tag != '' && vars.QA_DEPLOY_ENABLED == 'true'
-    permissions:
-      contents: read
-      deployments: write
-      actions: read
-    uses: ./.github/workflows/deploy-env.yml
-    # The environment's secrets (DB connections) reach a reusable workflow only with inherit
-    # (actions/runner#4453); declaring environment: in the called job is not enough.
-    secrets: inherit
-    with:
-      environment: qa
-      tag: ${{ needs.package.outputs.tag }}
-      skip-if-older: true
-
   # Task 3.5: if anything after the number was reserved failed, free the number (no package exists).
   release-number-cleanup:
-    name: Free the build number after a failure
+    name: Clean up after a failure
     needs: [package, install-test, publish]
-    if: failure() && needs.package.outputs.tag != ''
+    if: failure() && needs.package.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: write
     steps:
-      - env:
+      - name: Delete the package of this failed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "package") | .id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "Deleted package artifact $id: no package survives a failed run."
+          done
+      - name: Free the build number
+        if: needs.package.outputs.tag != ''
+        env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.package.outputs.tag }}
         run: |

@@ -1,0 +1,144 @@
+# CI-Kit M4 - reusable: install a pre-built release on one environment (or roll back to an earlier one).
+# Called by deploy.yml (qa), promote.yml (staging) and rollback.yml. Never builds anything (task 4.4).
+name: Deploy environment (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }        # qa | staging
+      build:       { type: string, required: true }        # build number N (release tag build-N)
+      mode:        { type: string, default: deploy }       # deploy | rollback
+      require_backup: { type: boolean, default: false }    # task 4.6: true on staging
+      skip_if_older: { type: boolean, default: false }     # qa auto-deploy: never go back to an older build
+
+env:
+  HEALTH_PATH: /health
+  HEALTH_TIMEOUT_SEC: 90
+  KEEP_RELEASES: ${{ vars.DEPLOY_KEEP_RELEASES || 5 }}   # task 4.11 (current + rollback build always kept)
+  KEEP_BACKUPS: ${{ vars.DEPLOY_KEEP_BACKUPS || 5 }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Find build ${{ inputs.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        name: Check the build number, tag and package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUILD: ${{ inputs.build }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          [[ "$BUILD" =~ ^[0-9]+$ ]] || { echo "::error::Build must be a number, got '$BUILD'."; exit 1; }
+          sha=$(gh api "repos/$REPO/commits/build-$BUILD" --jq .sha 2>/dev/null) || { echo "::error::Tag build-$BUILD does not exist."; exit 1; }
+          if [[ "$MODE" == deploy ]]; then
+            gh release view "build-$BUILD" -R "$REPO" --json assets --jq '.assets[].name' | grep -q '\.zip$' \
+              || { echo "::error::Release build-$BUILD has no package. Deploys never rebuild: publish it first."; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "build-$BUILD = $sha"
+
+  deploy:
+    name: ${{ inputs.mode }} build ${{ inputs.build }} on ${{ inputs.environment }}
+    needs: resolve
+    runs-on: "deploy-${{ inputs.environment }}"   # this environment's own runner only (M5 5.1-5.3)
+    environment:
+      name: ${{ inputs.environment }}       # approval rules (staging) apply here
+      deployment: false                     # the deployment record is created below with the BUILD's SHA
+    concurrency:                            # task 4.5: one at a time per environment, never cancelled;
+      group: deploy-${{ inputs.environment }}   # a waiting run is replaced by the newest one
+      cancel-in-progress: false
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: write
+    defaults:
+      run:
+        shell: pwsh                         # PowerShell 7 (installed by server\install-prereqs.ps1)
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BUILD: ${{ inputs.build }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      ENV_NAME: ${{ inputs.environment }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Record the deployment on GitHub (in progress)
+        id: dep
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $body = @{ ref = $env:SHA; environment = $env:ENV_NAME; auto_merge = $false; required_contexts = @();
+                     description = "$env:MODE build-$env:BUILD"; payload = @{ build = [int]$env:BUILD; mode = $env:MODE } } | ConvertTo-Json -Depth 4
+          $d = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments" -Headers $h -Body $body -ContentType 'application/json'
+          $log = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID"
+          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/$($d.id)/statuses" -Headers $h -ContentType 'application/json' `
+            -Body (@{ state = 'in_progress'; log_url = $log } | ConvertTo-Json) | Out-Null
+          "id=$($d.id)" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
+          Write-Host "Deployment $($d.id): $env:MODE build-$env:BUILD ($env:SHA) -> $env:ENV_NAME"
+
+      - name: Environment secret check (task 5.5)
+        # GitHub gives a job only its own environment's secrets. The step gets only the random test secret
+        # CI_KIT_PROBE and prints a short fingerprint, so a test can tell qa's value from staging's.
+        env:
+          PROBE: ${{ secrets.CI_KIT_PROBE }}
+        run: |
+          if (-not $env:PROBE) { Write-Host "Environment '$env:ENV_NAME': no CI_KIT_PROBE secret (optional; SETUP.md Step 10)."; exit 0 }
+          $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($env:PROBE))).ToLower()
+          Write-Host "Environment '$env:ENV_NAME': CI_KIT_PROBE fingerprint: $($sha.Substring(0,12))"
+
+      - name: Get the deploy script (from this workflow's commit)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw' }
+          Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Headers $h -OutFile "$env:RUNNER_TEMP\deploy.ps1" `
+            -Uri "https://api.github.com/repos/$env:REPO/contents/.github/deploy/deploy.ps1?ref=$env:GITHUB_SHA"
+
+      - name: Download the pre-built package (never rebuild)
+        if: inputs.mode == 'deploy'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $rel = Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Uri "https://api.github.com/repos/$env:REPO/releases/tags/build-$env:BUILD" -Headers $h
+          $dir = Join-Path $env:RUNNER_TEMP 'pkg'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+          $sum = $rel.assets | Where-Object { $_.name -eq "$($zip.name).sha256" } | Select-Object -First 1
+          if (-not $zip -or -not $sum) { throw "Release build-$env:BUILD is missing its package or checksum." }
+          foreach ($a in $zip, $sum) {
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Uri $a.url -OutFile (Join-Path $dir $a.name) `
+              -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          }
+          $want = ((Get-Content (Join-Path $dir $sum.name) -Raw).Trim() -split '\s+')[0].ToLower()
+          $have = (Get-FileHash (Join-Path $dir $zip.name) -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $have) { throw 'Package checksum mismatch.' }
+          "PACKAGE=$(Join-Path $dir $zip.name)" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          Write-Host "Package OK: $($zip.name)"
+
+      - id: run
+        name: ${{ inputs.mode == 'deploy' && 'Back up, migrate, switch, check health' || 'Re-activate the earlier build, check health' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $a = @{ Mode = $env:MODE; HealthPath = $env:HEALTH_PATH; HealthTimeoutSec = [int]$env:HEALTH_TIMEOUT_SEC;
+                  KeepReleases = [int]$env:KEEP_RELEASES; KeepBackups = [int]$env:KEEP_BACKUPS }
+          if ($env:MODE -eq 'deploy') { $a.Package = $env:PACKAGE } else { $a.Build = [int]$env:BUILD }
+          if ('${{ inputs.require_backup }}' -eq 'true') { $a.RequireBackup = $true }
+          if ('${{ inputs.skip_if_older }}' -eq 'true') { $a.SkipIfOlder = $true }
+          & "$env:RUNNER_TEMP\deploy.ps1" @a
+
+      - name: Record the result on GitHub
+        if: always() && steps.dep.outputs.id != ''
+        run: |
+          $state = if ('${{ job.status }}' -ne 'success') { 'failure' } elseif ('${{ steps.run.outputs.skipped }}' -eq 'true') { 'inactive' } else { 'success' }
+          $port = $env:CI_KIT_PORT
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $body = @{ state = $state; environment_url = "http://localhost:$port"; log_url = "https://github.com/$env:REPO/actions/runs/$env:GITHUB_RUN_ID";
+                     description = "$env:MODE build-$env:BUILD $state" } | ConvertTo-Json
+          Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -Method Post -Uri "https://api.github.com/repos/$env:REPO/deployments/${{ steps.dep.outputs.id }}/statuses" -Headers $h -Body $body -ContentType 'application/json' | Out-Null
+          Write-Host "Deployment ${{ steps.dep.outputs.id }}: $state"
