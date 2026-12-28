@@ -38,7 +38,10 @@ scan_nuget() {
   if ! (cd "$dir/$API_DIR" && dotnet restore "$dir/$API_SOLUTION" -p:NuGetAudit=false -p:RestoreLockedMode="$locked") > "$tmp/nuget.log" 2>&1; then
     echo "dotnet restore failed:" >&2; tail -n 15 "$tmp/nuget.log" >&2; return 1
   fi
-  if ! (cd "$dir/$API_DIR" && dotnet list "$dir/$API_SOLUTION" package --vulnerable --include-transitive --no-restore --format json) > "$json" 2> "$tmp/nuget.err" \
+  # Always ask nuget.org: for a feed without vulnerability data the command says "no vulnerable packages",
+  # with no warning.
+  if ! (cd "$dir/$API_DIR" && dotnet list "$dir/$API_SOLUTION" package --vulnerable --include-transitive --no-restore \
+          --source https://api.nuget.org/v3/index.json --format json) > "$json" 2> "$tmp/nuget.err" \
      || ! jq -e '(.projects | type) == "array" and (.projects | length) > 0
                  and ([.problems[]? | select(.level == "error")] | length) == 0' "$json" > /dev/null 2>&1; then
     echo "dotnet list package gave no result:" >&2; head -c 1500 "$json" >&2; head -c 1000 "$tmp/nuget.err" >&2
