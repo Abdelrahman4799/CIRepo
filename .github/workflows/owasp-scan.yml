@@ -39,8 +39,9 @@ jobs:
       - name: Scan the backend and the npm packages
         run: bash .github/scripts/owasp-scan.sh "$RUNNER_TEMP/owasp-report"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}      # a scan that failed halfway may still have written its report
         with:
           name: owasp-report
           path: ${{ runner.temp }}/owasp-report
           retention-days: 90
-          if-no-files-found: error
+          if-no-files-found: warn
