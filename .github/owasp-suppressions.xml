@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- False alarms of the weekly OWASP scan. Add an entry only after checking the installed version against the
+     official advisory, and write the reason. Keep entries narrow: one package and the exact CVEs. -->
+<suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.4.xsd">
+  <suppress>
+    <notes>Azure.Core and System.ClientModel are not Azure Identity; OWASP matches them to it by their description.</notes>
+    <packageUrl regex="true">^pkg:generic/(Azure\.Core|System\.ClientModel)@.*$</packageUrl>
+    <cve>CVE-2023-36414</cve>
+    <cve>CVE-2023-36415</cve>
+    <cve>CVE-2024-29992</cve>
+    <cve>CVE-2024-35255</cve>
+  </suppress>
+  <suppress>
+    <notes>CVE-2023-36415 is for the Azure Identity packages of other languages. The .NET one is CVE-2023-36414, not hidden here.</notes>
+    <packageUrl regex="true">^pkg:generic/Azure\.Identity@.*$</packageUrl>
+    <cve>CVE-2023-36415</cve>
+  </suppress>
+  <suppress>
+    <notes>Fixed for .NET in Azure.Identity 1.11.4; OWASP compares with the JavaScript version numbers. Hidden from 1.12 on only.</notes>
+    <packageUrl regex="true">^pkg:generic/Azure\.Identity@1\.(1[2-9]|[2-9][0-9])\..*$</packageUrl>
+    <cve>CVE-2024-35255</cve>
+  </suppress>
+  <suppress>
+    <notes>These two are for the JavaScript and Node.js versions of MSAL, not for the .NET one.</notes>
+    <packageUrl regex="true">^pkg:generic/Microsoft\.Identity\.Client(\.Broker|\.Extensions\.Msal)?@.*$</packageUrl>
+    <cve>CVE-2026-108469</cve>
+    <cve>CVE-2026-109461</cve>
+  </suppress>
+</suppressions>

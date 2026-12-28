@@ -6,7 +6,7 @@ name: CI failure alert
 
 on:
   workflow_run:
-    workflows: [Release Package, Deploy to qa, Promote to staging, Roll back]
+    workflows: [Release Package, Deploy to qa, Promote to staging, Roll back, Weekly OWASP scan]
     types: [completed]
 
 permissions:
