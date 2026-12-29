@@ -70,6 +70,22 @@ jobs:
       ENV_NAME: ${{ inputs.environment }}
       MODE: ${{ inputs.mode }}
     steps:
+      # Task 4.4: staging needs an Engineering approval. GitHub's own "required reviewers" are not available for
+      # private repos on the Team plan, so the job itself checks who started it. Somebody else may start the run:
+      # it is refused, and an Engineering member approves it with "Re-run failed jobs".
+      # STAGING_APPROVERS must be a variable of the staging ENVIRONMENT (only admins can change it),
+      # not of the repository (anyone with write access can).
+      - name: Engineering approval (staging only)
+        if: inputs.environment == 'staging'
+        env:
+          APPROVERS: ${{ vars.STAGING_APPROVERS }}
+          WHO: ${{ github.triggering_actor }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allowed = @("$env:APPROVERS" -split '[\s,]+' | Where-Object { $_ })
+          if (-not $allowed) { Write-Host "::error::Set the variable STAGING_APPROVERS on the staging environment (GitHub logins of Engineering, separated by spaces)."; exit 1 }
+          if ($allowed -notcontains $env:WHO) { Write-Host "::error::$env:WHO is not in Engineering. An Engineering member ($($allowed -join ', ')) must open this run and press 'Re-run failed jobs' to approve it."; exit 1 }
+          Write-Host "Approved for staging by $env:WHO (Engineering)."
       - name: Record the deployment on GitHub (in progress)
         id: dep
         run: |
