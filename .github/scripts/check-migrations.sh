@@ -72,10 +72,11 @@ SELECT CONVERT(nvarchar(4000), line) FROM (
     FROM sys.columns c JOIN t ON t.object_id = c.object_id
   UNION ALL
   SELECT CONCAT('default', CHAR(9), t.name, '.', c.name, CHAR(9)) FROM sys.columns c JOIN t ON t.object_id = c.object_id WHERE c.default_object_id <> 0
+      AND REPLACE(REPLACE(REPLACE(UPPER(OBJECT_DEFINITION(c.default_object_id)), '(', ''), ')', ''), ' ', '') <> 'NULL'   -- DEFAULT NULL gives no value
   UNION ALL
   SELECT CONCAT('index', CHAR(9), t.name, '.', i.name, CHAR(9), IIF(i.is_unique = 1, 'unique ', ''),
     (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.object_id, k.column_id), ']'), ',') FROM sys.index_columns k WHERE k.object_id = i.object_id AND k.index_id = i.index_id AND k.is_included_column = 0),
-    ' where ' + i.filter_definition)
+    ' where ' + i.filter_definition, IIF(i.is_disabled = 1, ' disabled', ''))
     FROM sys.indexes i JOIN t ON t.object_id = i.object_id WHERE i.name IS NOT NULL
   UNION ALL
   SELECT CONCAT('foreign key', CHAR(9), t.name, '.', f.name, CHAR(9),
@@ -119,6 +120,7 @@ awk -F'\t' '
           if (a[1] != b[1]) print "column " name " was dropped and added again (its data is lost)"
           else { x = old[k]; y = new[k]; sub(/^[0-9]+ /, "", x); sub(/^[0-9]+ /, "", y); print "column " name " was changed from \"" x "\" to \"" y "\"" }
         }
+        else if (kind == "index" && new[k] ~ / disabled$/) print "index " name " was disabled"
         else if (kind == "index" && new[k] !~ /^unique/) continue
         else if (kind != "index") print kind " " name " was changed"
         else print kind " " name " was changed from \"" old[k] "\" to \"" new[k] "\""
