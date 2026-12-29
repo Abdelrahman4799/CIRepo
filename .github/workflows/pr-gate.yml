@@ -236,7 +236,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
         run: |
           # Labels are read live: a re-run (pr-gate-recheck.yml) keeps the event of the first run.
           labels=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')
@@ -278,7 +277,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          ENGINEERING_REVIEWERS: ${{ vars.ENGINEERING_REVIEWERS }}
         run: |
           # Labels are read live: a re-run (pr-gate-recheck.yml) keeps the event of the first run.
           labels=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')

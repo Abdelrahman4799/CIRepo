@@ -10,7 +10,14 @@ set -euo pipefail
 base=$(cd "$1" && pwd); head=$(cd "$2" && pwd)
 : "${API_DIR:?}" "${API_PROJECT:?}"
 work=$(mktemp -d); box="migcheck-$$"
-trap 'docker rm -f "$box" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+verdict=""   # set only when the comparison is complete: any other failure must end as 2, never as 1
+finish() {
+  local code=$?
+  docker rm -f "$box" >/dev/null 2>&1 || true; rm -rf "$work"
+  if (( code != 0 )) && [[ -z "$verdict" ]]; then echo "::error::The migration check could not finish (this is not a result about the migration)."; exit 2; fi
+  exit "$code"
+}
+trap finish EXIT
 broken() { echo "::error::$1"; exit 2; }
 
 # 1. The full SQL script of each side (idempotent, the same kind the release package contains).
@@ -61,29 +68,33 @@ SELECT CONVERT(nvarchar(4000), line) FROM (
   SELECT CONCAT('table', CHAR(9), name, CHAR(9), object_id) AS line FROM t
   UNION ALL
   SELECT CONCAT('column', CHAR(9), t.name, '.', c.name, CHAR(9), c.column_id, ' ', TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ') ',
-    IIF(c.is_nullable = 1, 'optional', 'required'), IIF(c.is_identity = 1, ' identity', ''), IIF(c.is_computed = 1, ' computed', ''), ' ', c.collation_name)
+    IIF(c.is_nullable = 1, 'optional', 'required'), IIF(c.is_identity = 1, ' identity', ''), IIF(c.is_computed = 1, ' computed ' + (SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', cc.definition), 2) FROM sys.computed_columns cc WHERE cc.object_id = c.object_id AND cc.column_id = c.column_id), ''), ' ', c.collation_name)
     FROM sys.columns c JOIN t ON t.object_id = c.object_id
   UNION ALL
   SELECT CONCAT('default', CHAR(9), t.name, '.', c.name, CHAR(9)) FROM sys.columns c JOIN t ON t.object_id = c.object_id WHERE c.default_object_id <> 0
   UNION ALL
   SELECT CONCAT('index', CHAR(9), t.name, '.', i.name, CHAR(9), IIF(i.is_unique = 1, 'unique ', ''),
-    (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.object_id, k.column_id), ']'), ',') FROM sys.index_columns k WHERE k.object_id = i.object_id AND k.index_id = i.index_id AND k.is_included_column = 0))
+    (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.object_id, k.column_id), ']'), ',') FROM sys.index_columns k WHERE k.object_id = i.object_id AND k.index_id = i.index_id AND k.is_included_column = 0),
+    ' where ' + i.filter_definition)
     FROM sys.indexes i JOIN t ON t.object_id = i.object_id WHERE i.name IS NOT NULL
   UNION ALL
   SELECT CONCAT('foreign key', CHAR(9), t.name, '.', f.name, CHAR(9),
-    (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.parent_object_id, k.parent_column_id), ']'), ',') FROM sys.foreign_key_columns k WHERE k.constraint_object_id = f.object_id))
+    (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.parent_object_id, k.parent_column_id), ']'), ',') FROM sys.foreign_key_columns k WHERE k.constraint_object_id = f.object_id),
+    ' -> ', OBJECT_SCHEMA_NAME(f.referenced_object_id), '.', OBJECT_NAME(f.referenced_object_id), ' ',
+    (SELECT STRING_AGG(COL_NAME(k.referenced_object_id, k.referenced_column_id), ',') FROM sys.foreign_key_columns k WHERE k.constraint_object_id = f.object_id),
+    ' on delete ', f.delete_referential_action_desc, ' on update ', f.update_referential_action_desc, IIF(f.is_disabled = 1, ' disabled', ''))
     FROM sys.foreign_keys f JOIN t ON t.object_id = f.parent_object_id
   UNION ALL
-  SELECT CONCAT('check rule', CHAR(9), t.name, '.', k.name, CHAR(9)) FROM sys.check_constraints k JOIN t ON t.object_id = k.parent_object_id
+  SELECT CONCAT('check rule', CHAR(9), t.name, '.', k.name, CHAR(9), CONVERT(varchar(64), HASHBYTES('SHA2_256', k.definition), 2), IIF(k.is_disabled = 1, ' disabled', '')) FROM sys.check_constraints k JOIN t ON t.object_id = k.parent_object_id
   UNION ALL
   SELECT CONCAT(CASE o.type WHEN 'V' THEN 'view' WHEN 'P' THEN 'procedure' WHEN 'SO' THEN 'sequence' WHEN 'SN' THEN 'synonym' WHEN 'TR' THEN 'trigger' ELSE 'function' END,
-    CHAR(9), SCHEMA_NAME(o.schema_id), '.', o.name, CHAR(9)) FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('V','P','SO','SN','TR','FN','IF','TF')
+    CHAR(9), SCHEMA_NAME(o.schema_id), '.', IIF(o.type = 'TR', OBJECT_NAME(o.parent_object_id) + '.', ''), o.name, CHAR(9), CONVERT(varchar(64), HASHBYTES('SHA2_256', OBJECT_DEFINITION(o.object_id)), 2)) FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('V','P','SO','SN','TR','FN','IF','TF')
 ) x ORDER BY line;
 SQL
 docker cp "$work/." "$box:/tmp/mig" >/dev/null
 docker exec -u 0 "$box" chmod -R a+rX /tmp/mig
 apply() { sql -d migcheck -i "/tmp/mig/$1.sql" >"$work/$1.out" 2>&1 || { tail -20 "$work/$1.out"; broken "The migrations of $2 fail on SQL Server."; }; }
-schema() { sql -d migcheck -h -1 -W -w 65535 -i /tmp/mig/schema.sql | tr -d '\r' | grep -v '^$' > "$1" || true; }
+schema() { sql -d migcheck -h -1 -W -w 65535 -i /tmp/mig/schema.sql | tr -d '\r' | sed '/^$/d' > "$1"; }
 apply base main; schema "$work/before"
 apply head "this PR"; schema "$work/after"
 [[ -s "$work/after" ]] || broken "The test database has no tables after the migrations of this PR."
@@ -106,6 +117,7 @@ awk -F'\t' '
           else { x = old[k]; y = new[k]; sub(/^[0-9]+ /, "", x); sub(/^[0-9]+ /, "", y); print "column " name " was changed from \"" x "\" to \"" y "\"" }
         }
         else if (kind == "index" && new[k] !~ /^unique/) continue
+        else if (kind != "index") print kind " " name " was changed"
         else print kind " " name " was changed from \"" old[k] "\" to \"" new[k] "\""
       }
     }
@@ -115,14 +127,20 @@ awk -F'\t' '
       if (kind == "column" && new[k] ~ / required/ && new[k] !~ / (identity|computed|timestamp)/ && !(("default" FS name) in new))
         print "new column " name " is required and has no default: the previous release cannot insert rows any more"
       if (kind == "check rule") print "new check rule " name " on an existing table can refuse data of the previous release"
+      if (kind == "trigger") print "new trigger " name " on an existing table can refuse data of the previous release"
       if (kind == "foreign key" || (kind == "index" && new[k] ~ /^unique/)) {
-        n = split(new[k], c, /[\[\]]/)
-        for (i = 2; i <= n; i += 2) if (("column" FS table "." c[i]) in old) { print "new " (kind == "index" ? "unique index" : kind) " " name " on an existing column can refuse data of the previous release"; break }
+        # Safe only when the previous release leaves a new column empty and empty values are not checked:
+        # a new optional column without default (a unique index must also skip empty values: WHERE [x] IS NOT NULL).
+        safe = 0; cols = new[k]; sub(/ (where|->) .*/, "", cols); n = split(cols, c, /[\[\]]/)
+        for (i = 2; i <= n; i += 2) { col = "column" FS table "." c[i]
+          if (!(col in old) && new[col] ~ / optional/ && !(("default" FS table "." c[i]) in new) && (kind != "index" || index(new[k], "[" c[i] "] IS NOT NULL"))) safe = 1 }
+        if (!safe) print "new " (kind == "index" ? "unique index" : kind) " " name " on an existing table can refuse data of the previous release"
       }
     }
   }' "$work/before" "$work/after" | sort > "$work/found"
 while IFS= read -r line; do problem "Not expand-only: $line."; done < "$work/found"
 
 echo "Schema changes of this PR (< main, > PR):"; diff "$work/before" "$work/after" | grep '^[<>]' | tr '\t' ' ' || echo "(none)"
+verdict=1
 if (( problems > 0 )); then echo "Found $problems problem(s)."; exit 1; fi
 echo "All new migrations are expand-only."

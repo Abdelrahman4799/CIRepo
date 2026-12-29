@@ -73,18 +73,22 @@ jobs:
       # Task 4.4: staging needs an Engineering approval. GitHub's own "required reviewers" are not available for
       # private repos on the Team plan, so the job itself checks who started it. Somebody else may start the run:
       # it is refused, and an Engineering member approves it with "Re-run failed jobs".
-      # STAGING_APPROVERS must be a variable of the staging ENVIRONMENT (only admins can change it),
-      # not of the repository (anyone with write access can).
+      # The team is .github/engineering-team.txt on the default branch: a repository variable would not do,
+      # because anyone with write access can change one.
       - name: Engineering approval (staging only)
         if: inputs.environment == 'staging'
         env:
-          APPROVERS: ${{ vars.STAGING_APPROVERS }}
           WHO: ${{ github.triggering_actor }}
+          MAIN: ${{ github.event.repository.default_branch }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $allowed = @("$env:APPROVERS" -split '[\s,]+' | Where-Object { $_ })
-          if (-not $allowed) { Write-Host "::error::Set the variable STAGING_APPROVERS on the staging environment (GitHub logins of Engineering, separated by spaces)."; exit 1 }
-          if ($allowed -notcontains $env:WHO) { Write-Host "::error::$env:WHO is not in Engineering. An Engineering member ($($allowed -join ', ')) must open this run and press 'Re-run failed jobs' to approve it."; exit 1 }
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw' }
+          $r = Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -UseBasicParsing -Headers $h `
+            -Uri "https://api.github.com/repos/$env:REPO/contents/.github/engineering-team.txt?ref=$env:MAIN"
+          $text = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+          $team = @(($text -replace '#[^\r\n]*', '') -split '[\s,]+' | Where-Object { $_ })
+          if (-not $team) { Write-Host "::error::.github/engineering-team.txt on $env:MAIN lists nobody, so nobody can approve staging."; exit 1 }
+          if ($team -notcontains $env:WHO) { Write-Host "::error::$env:WHO is not in Engineering. An Engineering member ($($team -join ', ')) must open this run and press 'Re-run failed jobs' to approve it."; exit 1 }
           Write-Host "Approved for staging by $env:WHO (Engineering)."
       - name: Record the deployment on GitHub (in progress)
         id: dep
