@@ -18,7 +18,7 @@ finish() {
   exit "$code"
 }
 trap finish EXIT
-broken() { echo "::error::$1"; exit 2; }
+broken() { echo "::error::$1"; verdict=1; exit 2; }
 
 # 1. The full SQL script of each side (idempotent, the same kind the release package contains).
 ef_version=$(grep -ohE 'Microsoft\.EntityFrameworkCore[.A-Za-z]*" Version="[^"]+' "$head/$API_PROJECT" | head -1 | sed 's/.*Version="//' || true)
@@ -82,7 +82,7 @@ SELECT CONVERT(nvarchar(4000), line) FROM (
     (SELECT STRING_AGG(CONCAT('[', COL_NAME(k.parent_object_id, k.parent_column_id), ']'), ',') FROM sys.foreign_key_columns k WHERE k.constraint_object_id = f.object_id),
     ' -> ', OBJECT_SCHEMA_NAME(f.referenced_object_id), '.', OBJECT_NAME(f.referenced_object_id), ' ',
     (SELECT STRING_AGG(COL_NAME(k.referenced_object_id, k.referenced_column_id), ',') FROM sys.foreign_key_columns k WHERE k.constraint_object_id = f.object_id),
-    ' on delete ', f.delete_referential_action_desc, ' on update ', f.update_referential_action_desc, IIF(f.is_disabled = 1, ' disabled', ''))
+    ' on delete ', f.delete_referential_action, ' on update ', f.update_referential_action, IIF(f.is_disabled = 1, ' disabled', ''))
     FROM sys.foreign_keys f JOIN t ON t.object_id = f.parent_object_id
   UNION ALL
   SELECT CONCAT('check rule', CHAR(9), t.name, '.', k.name, CHAR(9), CONVERT(varchar(64), HASHBYTES('SHA2_256', k.definition), 2), IIF(k.is_disabled = 1, ' disabled', '')) FROM sys.check_constraints k JOIN t ON t.object_id = k.parent_object_id
@@ -94,7 +94,10 @@ SQL
 docker cp "$work/." "$box:/tmp/mig" >/dev/null
 docker exec -u 0 "$box" chmod -R a+rX /tmp/mig
 apply() { sql -d migcheck -i "/tmp/mig/$1.sql" >"$work/$1.out" 2>&1 || { tail -20 "$work/$1.out"; broken "The migrations of $2 fail on SQL Server."; }; }
-schema() { sql -d migcheck -h -1 -W -w 65535 -i /tmp/mig/schema.sql | tr -d '\r' | sed '/^$/d' > "$1"; }
+schema() {
+  sql -d migcheck -h -1 -W -w 65535 -i /tmp/mig/schema.sql > "$1.raw" 2>&1 || { tail -20 "$1.raw"; broken "Could not read the schema of the test database."; }
+  tr -d '\r' < "$1.raw" | sed '/^$/d' > "$1"
+}
 apply base main; schema "$work/before"
 apply head "this PR"; schema "$work/after"
 [[ -s "$work/after" ]] || broken "The test database has no tables after the migrations of this PR."
