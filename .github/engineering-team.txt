@@ -1,0 +1,4 @@
+# GitHub logins of the Engineering team, one per line. They can approve staging deploys, breaking API
+# changes and migrations that are not expand-only. Always read from main, and .github/ needs a code owner's
+# approval, so nobody can add themselves in the PR they want to approve.
+Abdelrahman4799
